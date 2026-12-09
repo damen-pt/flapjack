@@ -25,7 +25,7 @@ func interruptible() (context.Context, context.CancelFunc) {
 
 // bmcFlags build a driver for a node's BMC.
 type bmcFlags struct {
-	user, passwordFile, ca *string
+	user, passwordFile, ca, credsDir *string
 }
 
 func addBMCFlags(fs *flag.FlagSet) bmcFlags {
@@ -33,12 +33,26 @@ func addBMCFlags(fs *flag.FlagSet) bmcFlags {
 		user:         fs.String("bmc-user", "admin", "BMC user"),
 		passwordFile: fs.String("bmc-password-file", "", "file holding the BMC password"),
 		ca:           fs.String("bmc-ca", "", "CA that signs (or is) the BMC certificates (Redfish; required)"),
+		credsDir:     fs.String("bmc-credentials-dir", bmc.DefaultCredentialsDir, "per-BMC credentials, one file per node's bmc.credentialRef"),
 	}
 }
 
 func (f bmcFlags) driver(c *apiClient, n v1.Node) (bmc.Driver, error) {
-	if *f.passwordFile == "" {
-		return nil, errors.New("--bmc-password-file is required")
+	user, password := *f.user, ""
+	switch {
+	case n.BMC.CredentialRef != "":
+		var err error
+		if user, password, err = bmc.Credential(*f.credsDir, n.BMC.CredentialRef, *f.user); err != nil {
+			return nil, fmt.Errorf("node %s: %w", n.Name, err)
+		}
+	case *f.passwordFile == "":
+		return nil, errors.New("node has no bmc.credentialRef: pass --bmc-password-file")
+	default:
+		pw, err := os.ReadFile(*f.passwordFile)
+		if err != nil {
+			return nil, err
+		}
+		password = strings.TrimSpace(string(pw))
 	}
 	// Before flapjack powers a node on or cycles it, it opens the node's
 	// boot window, so the boot it starts can enroll (bootWindow armed).
@@ -50,11 +64,7 @@ func (f bmcFlags) driver(c *apiClient, n v1.Node) (bmc.Driver, error) {
 	}
 	switch n.BMC.Driver {
 	case v1.BMCRedfish, "":
-		pw, err := os.ReadFile(*f.passwordFile)
-		if err != nil {
-			return nil, err
-		}
-		r, err := bmc.NewRedfish(n.BMC.Address, *f.user, strings.TrimSpace(string(pw)), *f.ca)
+		r, err := bmc.NewRedfish(n.BMC.Address, user, password, *f.ca)
 		if err != nil {
 			return nil, err
 		}
@@ -65,7 +75,10 @@ func (f bmcFlags) driver(c *apiClient, n v1.Node) (bmc.Driver, error) {
 			return nil, fmt.Errorf("node %s: IPMI is insecure (its handshake leaks a crackable password hash); set bmc.allowIPMI on the node to use it anyway, or switch it to Redfish", n.Name)
 		}
 		fmt.Fprintf(os.Stderr, "warning: %s: using IPMI, an insecure BMC protocol (allowIPMI is set)\n", n.Name)
-		return bmc.IPMI{Exec: sys.Exec{}, Host: n.BMC.Address, User: *f.user, PasswordFile: *f.passwordFile, BeforePower: arm}, nil
+		if n.BMC.CredentialRef != "" {
+			return nil, fmt.Errorf("node %s: credentialRef is for Redfish; IPMI uses --bmc-password-file", n.Name)
+		}
+		return bmc.IPMI{Exec: sys.Exec{}, Host: n.BMC.Address, User: user, PasswordFile: *f.passwordFile, BeforePower: arm}, nil
 	}
 	return nil, fmt.Errorf("node %s: unknown BMC driver %q", n.Name, n.BMC.Driver)
 }

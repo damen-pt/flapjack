@@ -197,7 +197,8 @@ func TestTwoRacks(t *testing.T) {
 			t.Errorf("r1 fetched r2's sealed secret: %d", code)
 		}
 		_, csr, _ := pki.NewKey()
-		req := server.EnrollRequest{Node: r2n01.name, MAC: r2n01.mac, Ticket: c.ticket(r2n01.mac), CSR: csr}
+		req := server.EnrollRequest{Node: r2n01.name, MAC: r2n01.mac, CSR: csr}
+		req.Prove(c.ticket(r2n01.mac))
 		if code := status(t, up, http.MethodPost, "https://"+headAddr+"/tentacle/v1/enroll", req); code != http.StatusForbidden {
 			t.Errorf("r1 enrolled an r2 node: %d", code)
 		}
@@ -244,7 +245,8 @@ func TestTwoRacks(t *testing.T) {
 		if err := n.creds.Enroll(ectx, n.mac, used); err != nil {
 			t.Fatalf("valid enrollment: %v", err)
 		}
-		ok := server.EnrollRequest{Node: n.name, MAC: n.mac, Ticket: used, CSR: csr}
+		ok := server.EnrollRequest{Node: n.name, MAC: n.mac, CSR: csr}
+		ok.Prove(used)
 		if code := status(t, up, http.MethodPost, "https://"+headAddr+"/tentacle/v1/enroll", ok); code != http.StatusForbidden {
 			t.Errorf("ticket reused: %d", code)
 		}
@@ -261,7 +263,8 @@ func TestTwoRacks(t *testing.T) {
 			t.Errorf("renewed a superseded certificate: %d", code)
 		}
 		other := c.nodes[2]
-		stolen := server.EnrollRequest{Node: n.name, MAC: other.mac, Ticket: c.ticket(other.mac), CSR: csr}
+		stolen := server.EnrollRequest{Node: n.name, MAC: other.mac, CSR: csr}
+		stolen.Prove(c.ticket(other.mac))
 		if code := status(t, up, http.MethodPost, "https://"+headAddr+"/tentacle/v1/enroll", stolen); code != http.StatusForbidden {
 			t.Errorf("enrolled with another node's MAC and ticket: %d", code)
 		}

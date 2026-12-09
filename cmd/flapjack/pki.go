@@ -42,7 +42,15 @@ func pkiInit(args []string) error {
 	if len(hosts) == 0 {
 		return errors.New("pass --boot-address: nodes boot over HTTPS only, so the head needs a boot certificate")
 	}
-	wrote, err := pki.Init(pki.InitOptions{Dir: *dir, HeadName: *head, BootHosts: hosts})
+	// Files re-created in an installed PKI directory keep its group, so
+	// the service can still read them.
+	gid := 0
+	if fi, err := os.Stat(*dir); err == nil {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			gid = int(st.Gid)
+		}
+	}
+	wrote, err := pki.Init(pki.InitOptions{Dir: *dir, HeadName: *head, BootHosts: hosts, GID: gid})
 	for _, f := range wrote {
 		fmt.Println("wrote", f)
 	}
@@ -127,6 +135,54 @@ func pkiIssue(args []string) error {
 	}
 	if id.Role == pki.Tentacle {
 		fmt.Printf("copy them to /etc/flapjack/tentacle/ on the tentacle, and add the rack to \"tentacles\" in %s\n", server.DefaultConfig)
+	}
+	return nil
+}
+
+func pkiRenew(args []string) error {
+	fs := flags("pki renew", "")
+	dir := fs.String("dir", defaultPKIDir(), "PKI directory")
+	within := fs.Duration("within", 30*24*time.Hour, "renew certificates that end within this long")
+	force := fs.Bool("force", false, "renew all of them now")
+	ttl := fs.Duration("ttl", 365*24*time.Hour, "lifetime of the renewed certificates")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ca, err := pki.LoadCA(filepath.Join(*dir, pki.CACertFile), filepath.Join(*dir, pki.CAKeyFile))
+	if err != nil {
+		return err
+	}
+	bca, err := pki.LoadCA(filepath.Join(*dir, pki.BootCACertFile), filepath.Join(*dir, pki.BootCAKeyFile))
+	if err != nil {
+		return fmt.Errorf("boot CA: %w", err)
+	}
+	renewed := 0
+	for _, r := range []struct {
+		ca        *pki.CA
+		cert, key string
+	}{
+		{ca, pki.HeadCertFile, pki.HeadKeyFile},
+		{ca, pki.AdminCertFile, pki.AdminKeyFile},
+		{bca, pki.BootCertFile, pki.BootKeyFile},
+	} {
+		cert, key := filepath.Join(*dir, r.cert), filepath.Join(*dir, r.key)
+		subj, end, soon, ok := pki.Expiring(cert, *within, time.Now())
+		if !ok {
+			continue
+		}
+		if !soon && !*force {
+			fmt.Printf("%s (%s) is good until %s\n", cert, subj, end.Local().Format(time.DateTime))
+			continue
+		}
+		leaf, err := pki.Renew(r.ca, cert, key, *ttl)
+		if err != nil {
+			return fmt.Errorf("%s: %w", cert, err)
+		}
+		renewed++
+		fmt.Printf("renewed %s (%s) until %s\n", cert, subj, leaf.NotAfter.Local().Format(time.DateTime))
+	}
+	if renewed > 0 {
+		fmt.Println("flapjack.service picks the new certificates up on its next connections; no restart needed")
 	}
 	return nil
 }

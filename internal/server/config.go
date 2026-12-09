@@ -111,8 +111,13 @@ type Config struct {
 
 // BMCConfig is how the head reaches nodes' Redfish BMCs.
 type BMCConfig struct {
-	User         string `json:"user,omitempty"` // default "admin"
-	PasswordFile string `json:"passwordFile"`
+	User string `json:"user,omitempty"` // default "admin"
+	// PasswordFile is the password for BMCs whose node names no
+	// credentialRef. CredentialsDir (default /etc/flapjack/bmc) holds one
+	// file per credentialRef: prefer a credential per BMC, so one
+	// compromised BMC does not give away all of them.
+	PasswordFile   string `json:"passwordFile,omitempty"`
+	CredentialsDir string `json:"credentialsDir,omitempty"`
 	// CA signs (or is) the BMCs' certificates. Required: the system trust
 	// store is never used for BMCs.
 	CA string `json:"ca"`
@@ -286,8 +291,8 @@ func (c *Config) validate() error {
 	if c.ArmFor < Duration(time.Minute) {
 		return errors.New("armFor must be at least 1m")
 	}
-	if c.BMC != nil && (c.BMC.PasswordFile == "" || c.BMC.CA == "") {
-		return errors.New("bmc: set passwordFile and ca (BMC certificates are never checked against the system trust store)")
+	if c.BMC != nil && c.BMC.CA == "" {
+		return errors.New("bmc: set ca (BMC certificates are never checked against the system trust store)")
 	}
 	if c.BMC != nil && c.BMC.Poll < Duration(time.Second) {
 		return errors.New("bmc: poll must be at least 1s")

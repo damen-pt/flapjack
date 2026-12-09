@@ -82,7 +82,11 @@ A tentacle is a relay, never an authority:
   compromised tentacle can delay changes but cannot alter them, mint
   certificates, or act for any rack but the one its certificate names.
 - Secrets reach it only sealed to each node's boot-time key
-  (ML-KEM-768 + X25519), so it cannot read them.
+  (ML-KEM-768 + X25519), so it cannot read them. A node's boot ticket
+  never passes through it either: the agent sends only a proof bound to
+  its own key, which a tentacle cannot reuse. (A tentacle that runs its
+  rack's DHCP relays the rack's boot scripts, tickets included, so it is
+  trusted with that rack's identities.)
 
 **An audit trail.** DHCP leases, boots, switches, rollbacks, drift, repairs
 and every admin action land on one event timeline, with who did it and why.

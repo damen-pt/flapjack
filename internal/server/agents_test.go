@@ -58,6 +58,9 @@ func TestHeadAgentsEnrollOverMTLS(t *testing.T) {
 		if req.Ticket != "" && req.SealKey == nil {
 			req.SealKey = seal.PublicKey().Bytes()
 		}
+		if req.Ticket != "" {
+			req.Prove(req.Ticket)
+		}
 		b, _ := json.Marshal(req)
 		resp, err := client.Post(srv.URL+"/agent/v1/enroll", "application/json", bytes.NewReader(b))
 		if err != nil {

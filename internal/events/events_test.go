@@ -86,3 +86,25 @@ func TestCorrelateFindsTheBadRollout(t *testing.T) {
 		t.Fatalf("fleet-wide change should rank lower: %+v", got[1])
 	}
 }
+
+func TestLogRotates(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "events.jsonl")
+	l, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	l.MaxSize = 1000
+	start := time.Now().Add(-time.Hour)
+	for i := range 40 {
+		l.Append(Event{Time: start.Add(time.Duration(i) * time.Minute), Category: Boot, Type: "boot.dhcp", Node: "n1"})
+	}
+	if fi, _ := os.Stat(p); fi.Size() > 1200 {
+		t.Fatalf("current file is %d bytes", fi.Size())
+	}
+	all, _ := l.Query(Filter{})
+	recent, _ := l.Query(Filter{Since: start.Add(35 * time.Minute)})
+	if len(all) == 0 || len(all) >= 40 || len(recent) != 5 || !recent[0].Time.Equal(start.Add(35*time.Minute)) {
+		t.Fatalf("%d events kept, %d recent", len(all), len(recent))
+	}
+}

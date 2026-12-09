@@ -15,10 +15,12 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -84,18 +86,24 @@ type Overlays interface {
 type Server struct {
 	Store    *store.Store
 	Overlays Overlays // optional
-	// Tokens maps HashToken(token) → principal.
-	Tokens map[string]Principal
-	Now    func() time.Time
+	// Tokens maps HashToken(token) → principal. With TokensFile set they
+	// are re-read from it when it changes, so adding or revoking a token
+	// needs no restart (a file that fails to parse keeps the last good set).
+	Tokens     map[string]Principal
+	TokensFile string
+	tokMu      sync.Mutex
+	tokStamp   time.Time
+	Now        func() time.Time
 	// RequireCert also demands a verified cluster certificate on every
 	// request: an admin's for admin tokens, the node's own for a
 	// node-scoped token. A stolen token alone is then useless.
 	RequireCert bool
 	// ArmBoot opens a node's boot window (POST /v1/nodes/{name}/boot).
 	ArmBoot func(node, actor string) error
-	// Revoked is told a node's certificates were revoked, so relays
-	// (tentacles) can be told too.
-	Revoked func(node string)
+	// Changed is told which racks' nodes changed (a revocation, a node
+	// added, moved or edited), or nothing for every rack (a class), so
+	// relays (tentacles) fetch their rack's state again.
+	Changed func(racks ...string)
 }
 
 func (s *Server) auth(r *http.Request) (Principal, bool) {
@@ -104,12 +112,27 @@ func (s *Server) auth(r *http.Request) (Principal, bool) {
 		return Principal{}, false
 	}
 	h := HashToken(tok)
-	for k, p := range s.Tokens {
+	for k, p := range s.tokens() {
 		if subtle.ConstantTimeCompare([]byte(k), []byte(h)) == 1 {
 			return p, true
 		}
 	}
 	return Principal{}, false
+}
+
+func (s *Server) tokens() map[string]Principal {
+	s.tokMu.Lock()
+	defer s.tokMu.Unlock()
+	if s.TokensFile == "" {
+		return s.Tokens
+	}
+	if fi, err := os.Stat(s.TokensFile); err == nil && !fi.ModTime().Equal(s.tokStamp) {
+		var t map[string]Principal
+		if b, err := os.ReadFile(s.TokensFile); err == nil && json.Unmarshal(b, &t) == nil {
+			s.Tokens, s.tokStamp = t, fi.ModTime()
+		}
+	}
+	return s.Tokens
 }
 
 type handler func(p Principal, w http.ResponseWriter, r *http.Request) (any, error)
@@ -201,7 +224,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		return s.Store.Explain(r.PathValue("name"), since)
 	}))
-	mux.Handle("GET /v1/events", s.route(Viewer, func(_ Principal, _ http.ResponseWriter, r *http.Request) (any, error) {
+	mux.Handle("GET /v1/events", s.route(Viewer, func(_ Principal, w http.ResponseWriter, r *http.Request) (any, error) {
 		since, err := s.parseSince(r, 24*time.Hour)
 		if err != nil {
 			return nil, err
@@ -214,7 +237,20 @@ func (s *Server) Handler() http.Handler {
 		if t := q.Get("type"); t != "" {
 			f.Types = strings.Split(t, ",")
 		}
-		return s.Store.Events.Query(f)
+		limit := 10000
+		if v := q.Get("limit"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > 100000 {
+				return nil, errors.Join(errBadRequest, errors.New("limit must be 1 to 100000"))
+			}
+			limit = n
+		}
+		evs, err := s.Store.Events.Query(f)
+		if len(evs) > limit {
+			w.Header().Set("X-Flapjack-Truncated", strconv.Itoa(len(evs)-limit))
+			evs = evs[len(evs)-limit:] // the newest
+		}
+		return evs, err
 	}))
 	transition := func(to v1.Phase) handler {
 		return func(p Principal, w http.ResponseWriter, r *http.Request) (any, error) {
@@ -269,9 +305,7 @@ func (s *Server) Handler() http.Handler {
 		if err != nil {
 			return nil, err
 		}
-		if s.Revoked != nil {
-			s.Revoked(n.Name)
-		}
+		s.changed(n.Rack)
 		return map[string]string{"node": n.Name, "certsFrom": from.UTC().Format(time.RFC3339Nano)}, nil
 	}))
 	// Events records a change made outside the server (firmware flashed or
@@ -317,6 +351,7 @@ func (s *Server) Handler() http.Handler {
 		if err := s.Store.PutClass(c); err != nil {
 			return nil, err
 		}
+		s.changed()
 		return c, s.audit(p, "", "class.put", c.Name)
 	}))
 	mux.Handle("PUT /v1/nodes/{name}", s.route(Admin, func(p Principal, w http.ResponseWriter, r *http.Request) (any, error) {
@@ -327,9 +362,11 @@ func (s *Server) Handler() http.Handler {
 		if err := validateNode(n); err != nil {
 			return nil, errors.Join(errBadRequest, err)
 		}
+		old, _ := s.Store.Node(n.Name)
 		if err := s.Store.PutNode(n); err != nil {
 			return nil, err
 		}
+		s.changed(old.Rack, n.Rack)
 		if err := s.audit(p, n.Name, "node.put", n.Name); err != nil {
 			return nil, err
 		}
@@ -486,6 +523,12 @@ func validateNode(n v1.Node) error {
 		}
 	}
 	return nil
+}
+
+func (s *Server) changed(racks ...string) {
+	if s.Changed != nil {
+		s.Changed(racks...)
+	}
 }
 
 func (s *Server) audit(p Principal, node, typ, msg string) error {

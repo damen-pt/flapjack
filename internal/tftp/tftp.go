@@ -34,6 +34,11 @@ const (
 	defaultRetries  = 5
 	defaultTimeout  = time.Second
 	maxRequestBytes = 512
+	// maxTimeout bounds the client's timeout option, and maxTransfer a
+	// whole transfer: a request nobody acknowledges must not hold one of
+	// the few transfer slots for long (5 tries x 255 s otherwise).
+	maxTimeout  = 5
+	maxTransfer = 5 * time.Minute
 )
 
 // Server serves files from Root.
@@ -178,6 +183,7 @@ func (s *Server) send(c *net.UDPConn, remote net.Addr, name, mode string, opts m
 		return 0, errors.Join(err, errors.New("not a regular file"))
 	}
 
+	deadline := time.Now().Add(maxTransfer)
 	blksize, timeout := defaultBlksize, s.Timeout
 	if timeout == 0 {
 		timeout = defaultTimeout
@@ -193,7 +199,9 @@ func (s *Server) send(c *net.UDPConn, remote net.Addr, name, mode string, opts m
 		oack = append(oack, "tsize", strconv.FormatInt(st.Size(), 10))
 	}
 	if v, ok := opts["timeout"]; ok {
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 255 {
+		// Larger values are declined (left out of the OACK), as RFC 2349
+		// allows; the default applies.
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= maxTimeout {
 			timeout = time.Duration(n) * time.Second
 			oack = append(oack, "timeout", v)
 		}
@@ -203,7 +211,7 @@ func (s *Server) send(c *net.UDPConn, remote net.Addr, name, mode string, opts m
 		for _, o := range oack {
 			pkt = append(append(pkt, o...), 0)
 		}
-		if err := exchange(c, remote, pkt, 0, timeout); err != nil {
+		if err := exchange(c, remote, pkt, 0, timeout, deadline); err != nil {
 			return 0, err
 		}
 	}
@@ -218,7 +226,7 @@ func (s *Server) send(c *net.UDPConn, remote net.Addr, name, mode string, opts m
 		}
 		binary.BigEndian.PutUint16(buf, opData)
 		binary.BigEndian.PutUint16(buf[2:], block)
-		if err := exchange(c, remote, buf[:4+n], block, timeout); err != nil {
+		if err := exchange(c, remote, buf[:4+n], block, timeout, deadline); err != nil {
 			return sent, err
 		}
 		sent += int64(n)
@@ -231,9 +239,12 @@ func (s *Server) send(c *net.UDPConn, remote net.Addr, name, mode string, opts m
 // exchange sends pkt until the client acknowledges block. Duplicate ACKs
 // for earlier blocks are ignored rather than answered, which avoids the
 // "sorcerer's apprentice" retransmission storm.
-func exchange(c *net.UDPConn, remote net.Addr, pkt []byte, block uint16, timeout time.Duration) error {
+func exchange(c *net.UDPConn, remote net.Addr, pkt []byte, block uint16, timeout time.Duration, end time.Time) error {
 	ack := make([]byte, 512)
 	for range defaultRetries {
+		if time.Now().After(end) {
+			return errors.New("transfer took too long")
+		}
 		if _, err := c.WriteTo(pkt, remote); err != nil {
 			return err
 		}

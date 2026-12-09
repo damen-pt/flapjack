@@ -183,7 +183,7 @@ func (b *Builder) Build(name string, spec Spec) (Info, error) {
 	if os.Geteuid() != 0 {
 		return info, errors.New("image build must run as root")
 	}
-	for _, tool := range []string{"dnf", "chroot", "mksquashfs", "mount", "umount"} {
+	for _, tool := range []string{"dnf", "chroot", "mksquashfs", "mount", "unshare"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			return info, fmt.Errorf("%s is required (dnf install squashfs-tools)", tool)
 		}
@@ -194,7 +194,11 @@ func (b *Builder) Build(name string, spec Spec) (Info, error) {
 	if err != nil {
 		return info, err
 	}
-	defer os.RemoveAll(work)
+	defer func() {
+		if err := removeBuild(work); err != nil {
+			b.logf("warning: %v", err)
+		}
+	}()
 	root := filepath.Join(work, "root")
 
 	pkgs := append(append(slices.Clone(Base), spec.ReleasePackage), spec.Packages...)
@@ -222,6 +226,9 @@ func (b *Builder) Build(name string, spec Spec) (Info, error) {
 	}
 	kver := mods[0].Name()
 	if err := b.initramfs(root, kver, filepath.Join(work, "initrd.img")); err != nil {
+		return info, err
+	}
+	if err := b.untrustBootCA(root); err != nil {
 		return info, err
 	}
 	if err := copyFile(filepath.Join(root, "lib", "modules", kver, "vmlinuz"), filepath.Join(work, "vmlinuz"), 0o644); err != nil {
@@ -254,7 +261,7 @@ func (b *Builder) Build(name string, spec Spec) (Info, error) {
 	}
 	info = Info{Name: name, Version: name + "@" + sum[:12], Created: time.Now().UTC(), Kernel: kver,
 		Rootfs: "sha256:" + sum, Size: size, Packages: n, Agent: "sha256:" + agentSum, Spec: spec}
-	if err := os.RemoveAll(root); err != nil {
+	if err := removeBuild(root); err != nil {
 		return info, err
 	}
 	meta, _ := json.MarshalIndent(info, "", "  ")
@@ -298,7 +305,8 @@ func (b *Builder) customize(root string, spec Spec) error {
 }
 
 // TrustFiles are the public PKI files an image carries, in
-// /etc/flapjack/pki. Never keys.
+// /etc/flapjack/pki. Never keys. The boot CA is also anchored in the
+// system trust store for the initramfs only (untrustBootCA).
 var TrustFiles = []string{"ca.pem", "generation.pub", "boot-ca.pem"}
 
 func (b *Builder) installTrust(root string) error {
@@ -331,32 +339,82 @@ func (b *Builder) installTrust(root string) error {
 
 // initramfs builds a generic (not host-only) initramfs inside the image,
 // with dmsquash-live and livenet so it can fetch the root filesystem.
+// dracut runs chrooted with the host's /proc, /sys and /dev bound in, in
+// a private mount namespace that ends with the command: however the
+// build ends (an error, Ctrl-C, a crash), nothing of the host stays
+// mounted under the build tree for a later delete to walk into.
 func (b *Builder) initramfs(root, kver, out string) error {
-	var mounted []string
-	defer func() {
-		for _, m := range slices.Backward(mounted) {
-			exec.Command("umount", m).Run()
-		}
-	}()
-	for _, m := range []string{"proc", "sys", "dev"} {
-		target := filepath.Join(root, m)
-		if err := b.run("mount", "--bind", "/"+m, target); err != nil {
-			return err
-		}
-		mounted = append(mounted, target)
-	}
 	if err := installVerifyModule(root); err != nil {
 		return err
 	}
 	tmp := "/tmp/flapjack-initrd.img"
-	if err := b.run("chroot", root, "dracut", "-q", "--no-hostonly", "--no-hostonly-cmdline",
-		"--add", "dmsquash-live livenet network-manager flapjack-verify", "--omit", "plymouth", "-f", tmp, kver); err != nil {
+	const script = `set -e
+for m in proc sys dev; do mount --bind "/$m" "$1/$m"; done
+exec chroot "$1" dracut -q --no-hostonly --no-hostonly-cmdline --add "dmsquash-live livenet network-manager flapjack-verify" --omit plymouth -f "$2" "$3"`
+	if err := b.run("unshare", "--mount", "--propagation", "private", "--", "sh", "-c", script, "sh", root, tmp, kver); err != nil {
 		return err
 	}
 	if err := copyFile(filepath.Join(root, tmp), out, 0o644); err != nil {
 		return err
 	}
 	return os.Remove(filepath.Join(root, tmp))
+}
+
+// untrustBootCA takes the boot CA back out of the image's system trust
+// store once the initramfs (where dracut needs it to fetch the root
+// filesystem) is built. Left in, every TLS client on every node would
+// trust a CA with no name constraints for any host on the internet. The
+// agent trusts the cluster CA from /etc/flapjack/pki, not the system
+// store.
+func (b *Builder) untrustBootCA(root string) error {
+	anchor := filepath.Join(root, "etc", "pki", "ca-trust", "source", "anchors", "flapjack-boot-ca.pem")
+	if _, err := os.Stat(anchor); err != nil {
+		return nil
+	}
+	if err := os.Remove(anchor); err != nil {
+		return err
+	}
+	return b.run("chroot", root, "update-ca-trust", "extract")
+}
+
+// removeBuild deletes a build tree, refusing if anything is still
+// mounted under it: os.RemoveAll would delete through a bind of the
+// host's /dev.
+func removeBuild(dir string) error {
+	if m, err := mountedUnder(dir); err != nil || m != "" {
+		if err == nil {
+			err = fmt.Errorf("%s is still mounted; unmount it, then delete %s", m, dir)
+		}
+		return err
+	}
+	return os.RemoveAll(dir)
+}
+
+// mountedUnder returns a mount point at or below dir, from
+// /proc/self/mountinfo, or "" (also where there is no /proc).
+func mountedUnder(dir string) (string, error) {
+	b, err := os.ReadFile("/proc/self/mountinfo")
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 5 {
+			continue
+		}
+		// Field 5 is the mount point, with spaces and the like octal-escaped.
+		mp := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(f[4])
+		if mp == abs || strings.HasPrefix(mp, abs+"/") {
+			return mp, nil
+		}
+	}
+	return "", nil
 }
 
 // Use makes version the current image for name.

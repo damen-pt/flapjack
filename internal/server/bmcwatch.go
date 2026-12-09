@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"sync"
@@ -52,7 +53,7 @@ func (p *PowerWatch) Run(ctx context.Context) {
 // Poll reads every node's power state once.
 func (p *PowerWatch) Poll(ctx context.Context) {
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 32)
+	sem := make(chan struct{}, 128) // BMCs answer slowly: a 15 s poll of thousands needs width
 	for _, n := range p.Windows.Store.Nodes("") {
 		d := p.Driver(n)
 		if d == nil {
@@ -112,10 +113,15 @@ func (p *PowerWatch) observe(n v1.Node, now string) {
 // RedfishDrivers builds Redfish drivers from the head's BMC settings,
 // caching one per node. IPMI BMCs are skipped: the watcher never uses an
 // insecure protocol.
+// Each node's credentialRef selects its credential; nodes without one use
+// the shared password file.
 func RedfishDrivers(c BMCConfig, logf func(string, ...any)) (func(v1.Node) bmc.Driver, error) {
-	pw, err := os.ReadFile(c.PasswordFile)
-	if err != nil {
-		return nil, err
+	var pw []byte
+	if c.PasswordFile != "" {
+		var err error
+		if pw, err = os.ReadFile(c.PasswordFile); err != nil {
+			return nil, err
+		}
 	}
 	var mu sync.Mutex
 	cache := map[string]bmc.Driver{}
@@ -126,11 +132,20 @@ func RedfishDrivers(c BMCConfig, logf func(string, ...any)) (func(v1.Node) bmc.D
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		key := n.Name + "|" + n.BMC.Address
+		key := n.Name + "|" + n.BMC.Address + "|" + n.BMC.CredentialRef
 		if d, ok := cache[key]; ok {
 			return d
 		}
-		r, err := bmc.NewRedfish(n.BMC.Address, c.User, strings.TrimSpace(string(pw)), c.CA)
+		user, pass, err := c.User, strings.TrimSpace(string(pw)), error(nil)
+		if n.BMC.CredentialRef != "" {
+			user, pass, err = bmc.Credential(c.CredentialsDir, n.BMC.CredentialRef, c.User)
+		} else if pw == nil {
+			err = errors.New("no credentialRef and no shared passwordFile")
+		}
+		var r *bmc.Redfish
+		if err == nil {
+			r, err = bmc.NewRedfish(n.BMC.Address, user, pass, c.CA)
+		}
 		if err != nil {
 			if !warned[key] && logf != nil {
 				logf("bmc watch: %s: %v", n.Name, err)

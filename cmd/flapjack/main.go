@@ -50,6 +50,7 @@ var commands = []command{
 	{"server install", "set up this head node: service user, config, API token, systemd unit", serverInstall, "Setup"},
 	{"pki init", "create the cluster CA, signing keys and boot certificate (idempotent)", pkiInit, "Setup"},
 	{"pki issue", "tentacle RACK | head NAME | admin NAME — issue a certificate from the cluster CA", pkiIssue, "Setup"},
+	{"pki renew", "re-issue the head's own certificates (head, boot, admin) before they end", pkiRenew, "Setup"},
 	{"pki show", "CERT.pem — show a certificate's identity and validity", pkiShow, "Setup"},
 	{"completion", "bash — print the shell completion script (> /etc/bash_completion.d/flapjack)", completionScript, "Setup"},
 

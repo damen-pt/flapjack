@@ -3,11 +3,14 @@ package server
 import (
 	"crypto/ed25519"
 	"crypto/hpke"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,8 +59,9 @@ func TestEnrollmentKeepsOneIdentity(t *testing.T) {
 	enroll := func(tkt string, from net.IP) (identity, error) {
 		key, csr, _ := pki.NewKey()
 		seal, _ := pki.NewSealKey()
-		c, err := o.enroll(ca, tk, time.Hour, n1(), EnrollRequest{Node: "n1", MAC: "52:54:00:00:00:11", Ticket: tkt, CSR: csr,
-			SealKey: seal.PublicKey().Bytes()}, from)
+		req := EnrollRequest{Node: "n1", MAC: "52:54:00:00:00:11", CSR: csr, SealKey: seal.PublicKey().Bytes()}
+		req.Prove(tkt)
+		c, err := o.enroll(ca, tk, time.Hour, n1(), req, from)
 		return identity{key, c}, err
 	}
 	renew := func(id identity) error {
@@ -72,7 +76,9 @@ func TestEnrollmentKeepsOneIdentity(t *testing.T) {
 		t.Fatalf("a ticket enrolled from another address: %v", err)
 	}
 	_, csr, _ := pki.NewKey()
-	if _, err := o.enroll(ca, tk, time.Hour, n1(), EnrollRequest{Node: "n1", MAC: "52:54:00:00:00:11", Ticket: tkt, CSR: csr}, addr); err == nil ||
+	noSeal := EnrollRequest{Node: "n1", MAC: "52:54:00:00:00:11", CSR: csr}
+	noSeal.Prove(tkt)
+	if _, err := o.enroll(ca, tk, time.Hour, n1(), noSeal, addr); err == nil ||
 		!strings.Contains(err.Error(), "seal key") {
 		t.Fatalf("enrolled without a seal key: %v", err)
 	}
@@ -167,8 +173,9 @@ func TestSecretsAreSealedToTheNode(t *testing.T) {
 		seal, _ := pki.NewSealKey()
 		_, csr, _ := pki.NewKey()
 		n, _ := o.Store.Node("n1")
-		c, err := o.enroll(ca, tk, time.Hour, n, EnrollRequest{Node: "n1", MAC: "52:54:00:00:00:11", Ticket: tkt, CSR: csr,
-			SealKey: seal.PublicKey().Bytes()}, net.ParseIP("10.0.0.11"))
+		req := EnrollRequest{Node: "n1", MAC: "52:54:00:00:00:11", CSR: csr, SealKey: seal.PublicKey().Bytes()}
+		req.Prove(tkt)
+		c, err := o.enroll(ca, tk, time.Hour, n, req, net.ParseIP("10.0.0.11"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -239,5 +246,74 @@ func TestRebootNotices(t *testing.T) {
 	fresh := SignRebootNotice("n1", c1.Leaf.Raw, k1, now, "nonce-6")
 	if err := s.check(ca, revoked, &fresh, now); err == nil {
 		t.Error("a revoked certificate's notice was accepted")
+	}
+}
+
+// TestRelayCannotRebindTicket: a relay (a tentacle) sees a node's ticket
+// enrollment but cannot swap in its own CSR or seal key, nor replay a
+// raw ticket.
+func TestRelayCannotRebindTicket(t *testing.T) {
+	o, _ := overlaySetup(t)
+	tk := &attest.Tickets{Key: make([]byte, 32), TTL: time.Minute}
+	tapi := &Tentacles{Overlays: o, CA: testCA(), Tickets: tk, Racks: []string{"r1"}, NodeCertTTL: time.Hour}
+	ticket, _ := tk.Issue("52:54:00:00:00:11")
+	_, nodeCSR, _ := pki.NewKey()
+	nodeSeal, _ := pki.NewSealKey()
+	real := EnrollRequest{Node: "n1", MAC: "52:54:00:00:00:11", CSR: nodeCSR, SealKey: nodeSeal.PublicKey().Bytes()}
+	if err := real.Prove(ticket); err != nil {
+		t.Fatal(err)
+	}
+	_, relayCSR, _ := pki.NewKey()
+	relaySeal, _ := pki.NewSealKey()
+	for name, forged := range map[string]EnrollRequest{
+		"csr":  {Node: real.Node, MAC: real.MAC, CSR: relayCSR, SealKey: real.SealKey, Ticket: real.Ticket, TicketProof: real.TicketProof},
+		"seal": {Node: real.Node, MAC: real.MAC, CSR: real.CSR, SealKey: relaySeal.PublicKey().Bytes(), Ticket: real.Ticket, TicketProof: real.TicketProof},
+		"raw":  {Node: real.Node, MAC: real.MAC, CSR: relayCSR, SealKey: relaySeal.PublicKey().Bytes(), Ticket: ticket},
+	} {
+		if _, err := tapi.enroll("r1", forged); err == nil {
+			t.Fatalf("relay rebound the ticket (%s)", name)
+		}
+	}
+	if _, err := tapi.enroll("r1", real); err != nil {
+		t.Fatalf("the node's own enrollment: %v", err)
+	}
+}
+
+// TestRenewAfterExpiry: a node whose certificate ran out while the head
+// was unreachable renews within RenewGrace, not after, and never once
+// revoked.
+func TestRenewAfterExpiry(t *testing.T) {
+	o, _ := overlaySetup(t)
+	ca := testCA()
+	n, _ := o.Store.Node("n1")
+	key, _, _ := pki.NewKey()
+	renew := func(cert *x509.Certificate) error {
+		_, csr, _ := pki.NewKey()
+		n, _ := o.Store.Node("n1")
+		_, err := o.enroll(ca, nil, time.Hour, n, EnrollRequest{Node: "n1", CSR: csr, Cert: cert.Raw, Proof: ed25519.Sign(key, RenewMessage(csr))}, nil)
+		return err
+	}
+	// The test CA is a minute old, so certificates here end seconds ago.
+	issue := func(ago time.Duration) *x509.Certificate {
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().Add(-ago).UnixNano()), NotBefore: time.Now().Add(-ago - 20*time.Second),
+			NotAfter: time.Now().Add(-ago), URIs: []*url.URL{pki.Identity{Role: pki.Node, Name: "n1"}.URI()},
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, key.Public(), ca.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, _ := x509.ParseCertificate(der)
+		return c
+	}
+	if err := renew(issue(10 * time.Second)); err != nil {
+		t.Fatalf("expired 10s ago: %v", err)
+	}
+	old := &x509.Certificate{NotAfter: time.Now().Add(-RenewGrace - time.Hour)}
+	if expiredWithinGrace(old, time.Now()) {
+		t.Fatal("renewable past the grace")
+	}
+	o.Store.Update(n.Name, func(n *v1.Node) ([]events.Event, error) { n.Status.CertsFrom = time.Now(); return nil, nil })
+	if err := renew(issue(5 * time.Second)); err == nil {
+		t.Fatal("renewed a revoked, expired certificate")
 	}
 }

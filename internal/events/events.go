@@ -6,6 +6,7 @@ package events
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -89,13 +90,22 @@ func (f Filter) Match(e Event) bool {
 	return true
 }
 
-// Log is an append-only JSON-lines event log on local disk.
+// Log is an append-only JSON-lines event log on local disk. When it
+// passes MaxSize it is renamed to <path>.1 (replacing the previous one)
+// and a new file is started, so it holds between one and two MaxSize of
+// the most recent events; queries read both.
 type Log struct {
 	mu   sync.Mutex
 	path string
 	f    *os.File
+	size int64
 	Now  func() time.Time
+	// MaxSize is the size at which the log rotates (default 256 MiB).
+	MaxSize int64
 }
+
+// DefaultMaxSize is the default Log.MaxSize.
+const DefaultMaxSize = 256 << 20
 
 // Open opens or creates the log at path.
 func Open(path string) (*Log, error) {
@@ -103,7 +113,34 @@ func Open(path string) (*Log, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Log{path: path, f: f, Now: time.Now}, nil
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &Log{path: path, f: f, size: fi.Size(), Now: time.Now}, nil
+}
+
+// rotate starts a new file once the current one is full. Call it with
+// mu held.
+func (l *Log) rotate() error {
+	max := l.MaxSize
+	if max <= 0 {
+		max = DefaultMaxSize
+	}
+	if l.size < max {
+		return nil
+	}
+	if err := os.Rename(l.path, l.path+".1"); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	l.f.Close()
+	l.f, l.size = f, 0
+	return nil
 }
 
 // OpenReadOnly opens the log at path for queries only; Append fails. The
@@ -140,20 +177,51 @@ func (l *Log) Append(e Event) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_, err = l.f.Write(append(b, '\n'))
+	if err := l.rotate(); err != nil {
+		return fmt.Errorf("rotating the event log: %w", err)
+	}
+	n, err := l.f.Write(append(b, '\n'))
+	l.size += int64(n)
 	return err
 }
 
-// Query returns matching events in time order.
+// Query returns matching events in time order, from the rotated file and
+// the current one.
 func (l *Log) Query(f Filter) ([]Event, error) {
-	r, err := os.Open(l.path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
+	var out []Event
+	for _, p := range []string{l.path + ".1", l.path} {
+		r, err := os.Open(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		evs, err := Read(r, f)
+		r.Close()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, evs...)
 	}
-	defer r.Close()
-	return Read(r, f)
+	slices.SortStableFunc(out, func(a, b Event) int { return a.Time.Compare(b.Time) })
+	return out, nil
+}
+
+// timePrefix is how every line Append writes starts.
+var timePrefix = []byte(`{"time":"`)
+
+// lineTime reads an event's time without decoding the whole line.
+func lineTime(line []byte) (time.Time, bool) {
+	rest, ok := bytes.CutPrefix(line, timePrefix)
+	if !ok {
+		return time.Time{}, false
+	}
+	i := bytes.IndexByte(rest, '"')
+	if i < 0 {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, string(rest[:i]))
+	return t, err == nil
 }
 
 // Read parses a JSON-lines event stream, returning matching events in time
@@ -163,6 +231,11 @@ func Read(r io.Reader, f Filter) ([]Event, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
 	for sc.Scan() {
+		// Most queries ask for recent events: skip older lines without
+		// decoding them.
+		if t, ok := lineTime(sc.Bytes()); ok && !f.Since.IsZero() && t.Before(f.Since) {
+			continue
+		}
 		var e Event
 		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
 			continue

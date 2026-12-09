@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -187,4 +188,41 @@ func TestBuildSwitchAgentRollback(t *testing.T) {
 func jsonOf(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+// TestRevisionsArePerRack: a change in one rack does not make another
+// rack's tentacle fetch a snapshot, and an envelope is re-signed only
+// once its node's generation moves.
+func TestRevisionsArePerRack(t *testing.T) {
+	o, _ := overlaySetup(t)
+	o.Store.PutNode(v1.Node{Name: "n3", Class: "compute", Rack: "r2", Interfaces: []v1.Interface{{MAC: "52:54:00:00:00:13", IP: "10.0.0.13"}}})
+	r1, _ := o.revision("r1")
+	r2, _ := o.revision("r2")
+	o.Changed("r2")
+	if now, _ := o.revision("r1"); now != r1 {
+		t.Fatal("r2's change moved r1")
+	}
+	if now, _ := o.revision("r2"); now == r2 {
+		t.Fatal("r2's change did not move r2")
+	}
+	o.notify("n1")
+	if now, _ := o.revision("r1"); now == r1 {
+		t.Fatal("n1's generation moving did not move r1")
+	}
+	o.Bump()
+	if now, _ := o.revision("r2"); now <= r2 {
+		t.Fatal("Bump did not move r2")
+	}
+
+	_, key, _ := ed25519.GenerateKey(nil)
+	o.Signer = &pki.Signer{Key: key}
+	g, _ := o.current("n1")
+	a, b := o.envelope("n1", g), o.envelope("n1", g)
+	if a.Issued != b.Issued {
+		t.Fatal("unchanged generation re-signed")
+	}
+	o.notify("n1")
+	if c := o.envelope("n1", g); c.Issued <= a.Issued {
+		t.Fatal("generation made current again kept its old envelope")
+	}
 }

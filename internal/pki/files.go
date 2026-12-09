@@ -168,7 +168,20 @@ func Init(o InitOptions) ([]string, error) {
 		if err != nil {
 			return wrote, err
 		}
-		if err := writeCA(bca, write, BootCACertFile, BootCAKeyFile); err != nil {
+		// Root only: the service never uses it (it signs with the
+		// code-signing key and serves boot.pem), and with it anyone could
+		// mint certificates iPXE and the initramfs trust.
+		rootOnly := func(name string, b []byte, mode os.FileMode) error {
+			if name == BootCAKeyFile {
+				if err := writeNew(p(name), b, 0o600, 0); err != nil {
+					return err
+				}
+				wrote = append(wrote, p(name))
+				return nil
+			}
+			return write(name, b, mode)
+		}
+		if err := writeCA(bca, rootOnly, BootCACertFile, BootCAKeyFile); err != nil {
 			return wrote, err
 		}
 	}

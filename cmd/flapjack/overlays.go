@@ -430,7 +430,7 @@ func agentRun(args []string) error {
 	}
 	go creds.Run(ctx)
 	a.Server, a.Client, a.Unseal = creds.Server, client, creds.Unseal
-	logf("flapjack agent: %s via %s, certificate until %s", node, via, creds.Certificate().Leaf.NotAfter.Format(time.RFC3339))
+	logf("flapjack agent: %s via %s, certificate until %s", node, via, creds.Leaf().NotAfter.Format(time.RFC3339))
 	err = a.Run(ctx)
 	if agent.Rebooting() {
 		// Opens this node's boot window on the head, so it can boot again

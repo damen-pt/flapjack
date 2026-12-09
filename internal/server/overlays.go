@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -39,8 +40,15 @@ type Overlays struct {
 	buildMu sync.Mutex // one build at a time keeps generation numbers sane
 	mu      sync.Mutex
 	changed map[string]chan struct{} // closed when a node's generation moves
-	rev     uint64                   // bumped on every generation move
-	revCh   chan struct{}            // closed and replaced when rev moves
+	// Revisions are per rack, so a change to one rack (an enrollment, a
+	// node's new generation) only makes that rack's tentacle fetch a
+	// snapshot. They are drawn from one counter, which starts at the
+	// head's start time so a restarted head never repeats one.
+	rev     uint64
+	rackRev map[string]uint64 // rack → revision of its last change
+	allRev  uint64            // revision of the last change to every rack
+	revCh   chan struct{}     // closed and replaced when any revision moves
+	envs    map[string]pki.Envelope
 }
 
 // NodeResult is what build or switch did for one node.
@@ -108,6 +116,10 @@ func (o *Overlays) Build(req apiserver.BuildRequest, actor string) (any, error) 
 		byClass[n.Class] = append(byClass[n.Class], n)
 	}
 	results := map[string]*NodeResult{}
+	var moved []string
+	// One notification after the whole build, not one per node: a class
+	// switch then wakes each rack's tentacle once.
+	defer func() { o.notify(moved...) }()
 	for className, nodes := range byClass {
 		var rn []render.Node
 		for _, n := range nodes {
@@ -144,8 +156,12 @@ func (o *Overlays) Build(req apiserver.BuildRequest, actor string) (any, error) 
 				r.To = cur.Number // already current
 				continue
 			}
-			if err := o.publish(n.Name, class, out, actor, req.Message, r); err != nil {
+			changed, err := o.publish(n.Name, class, out, actor, req.Message, r)
+			if err != nil {
 				r.Error = err.Error()
+			}
+			if changed {
+				moved = append(moved, n.Name)
 			}
 		}
 	}
@@ -156,24 +172,25 @@ func (o *Overlays) Build(req apiserver.BuildRequest, actor string) (any, error) 
 	return out, nil
 }
 
-func (o *Overlays) publish(node string, class v1.NodeClass, out *render.Output, actor, msg string, r *NodeResult) error {
+// publish records out as node's new generation and reports whether the
+// node's current generation moved; the caller notifies.
+func (o *Overlays) publish(node string, class v1.NodeClass, out *render.Output, actor, msg string, r *NodeResult) (bool, error) {
 	for d, b := range out.Content {
 		if !o.Content.Has(d) {
 			if err := o.Content.Put(d, b); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
 	g, changed, err := o.Gens.Add(node, out.Manifest, actor, msg, class.Overlays)
 	if err != nil {
-		return err
+		return changed, err
 	}
 	r.To = g.Number
 	if !changed {
-		return nil
+		return false, nil
 	}
-	o.notify(node)
-	return o.event(node, "overlay.switch", actor, msg, map[string]string{"generation": strconv.Itoa(g.Number), "from": strconv.Itoa(r.From)})
+	return true, o.event(node, "overlay.switch", actor, msg, map[string]string{"generation": strconv.Itoa(g.Number), "from": strconv.Itoa(r.From)})
 }
 
 // summarize keeps a change's path, action and overlay, not whole entries.
@@ -260,33 +277,73 @@ func (o *Overlays) event(node, typ, actor, msg string, data map[string]string) e
 	return o.Store.Events.Append(events.Event{Node: node, Category: events.Change, Type: typ, Actor: actor, Message: msg, Data: data})
 }
 
-func (o *Overlays) notify(node string) {
+// notify wakes the agents of nodes whose current generation moved and
+// moves their racks' revisions.
+func (o *Overlays) notify(nodes ...string) {
+	if len(nodes) == 0 {
+		return
+	}
+	racks := map[string]bool{}
+	for _, n := range nodes {
+		if nd, err := o.Store.Node(n); err == nil {
+			racks[nd.Rack] = true
+		}
+	}
+	o.mu.Lock()
+	for _, n := range nodes {
+		if ch, ok := o.changed[n]; ok {
+			close(ch)
+			delete(o.changed, n)
+		}
+		delete(o.envs, n) // the next envelope is signed afresh
+	}
+	o.mu.Unlock()
+	if len(racks) > 0 {
+		o.Changed(slices.Collect(maps.Keys(racks))...)
+	}
+}
+
+// Changed moves the revision of racks, or of every rack if none are
+// given, so their tentacles fetch a fresh snapshot (a node's certificate
+// rules changed, a node joined or left, a boot image became ready).
+func (o *Overlays) Changed(racks ...string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if ch, ok := o.changed[node]; ok {
-		close(ch)
-		delete(o.changed, node)
-	}
+	o.initRev()
 	o.rev++
+	if len(racks) == 0 {
+		o.allRev = o.rev
+	}
+	for _, r := range racks {
+		o.rackRev[r] = o.rev
+	}
 	if o.revCh != nil {
 		close(o.revCh)
 		o.revCh = nil
 	}
 }
 
-// Bump moves the revision without changing any node, so tentacles fetch
-// a fresh snapshot (a boot image became ready, or a class's image moved).
-func (o *Overlays) Bump() { o.notify("") }
+// Bump moves every rack's revision.
+func (o *Overlays) Bump() { o.Changed() }
 
-// revision returns the current revision and a channel closed when it
-// moves past it.
-func (o *Overlays) revision() (uint64, <-chan struct{}) {
+func (o *Overlays) initRev() {
+	if o.rackRev == nil {
+		o.rackRev = map[string]uint64{}
+		o.rev = uint64(time.Now().UnixNano())
+		o.allRev = o.rev
+	}
+}
+
+// revision returns rack's revision and a channel closed when any
+// revision moves past it (the caller checks whether its rack's did).
+func (o *Overlays) revision(rack string) (uint64, <-chan struct{}) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.initRev()
 	if o.revCh == nil {
 		o.revCh = make(chan struct{})
 	}
-	return o.rev, o.revCh
+	return max(o.rackRev[rack], o.allRev), o.revCh
 }
 
 // current is the node's current generation, empty generation 0 if none.
@@ -298,12 +355,32 @@ func (o *Overlays) current(node string) (gens.Generation, error) {
 	return g, err
 }
 
-// envelope signs g for node, or returns nil without a signer.
+// envelope signs g for node, or returns nil without a signer. A node's
+// envelope is reused until its current generation moves (notify), so
+// snapshots and long-polls do not re-sign what has not changed; a
+// generation made current again is signed afresh, later than any
+// envelope the node has seen.
 func (o *Overlays) envelope(node string, g gens.Generation) *pki.Envelope {
 	if o.Signer == nil {
 		return nil
 	}
-	e := o.Signer.Sign(node, g.Number, overlay.ManifestDigest(g.Manifest))
+	d := g.Digest
+	if d == "" {
+		d = overlay.ManifestDigest(g.Manifest)
+	}
+	o.mu.Lock()
+	e, ok := o.envs[node]
+	o.mu.Unlock()
+	if ok && e.Generation == g.Number && e.Digest == d {
+		return &e
+	}
+	e = o.Signer.Sign(node, g.Number, d)
+	o.mu.Lock()
+	if o.envs == nil {
+		o.envs = map[string]pki.Envelope{}
+	}
+	o.envs[node] = e
+	o.mu.Unlock()
 	return &e
 }
 

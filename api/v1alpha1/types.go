@@ -61,6 +61,12 @@ var transitions = map[Phase][]Phase{
 	PhaseRetired:      {},
 }
 
+// ValidPhase reports whether p is a lifecycle phase.
+func ValidPhase(p Phase) bool {
+	_, ok := transitions[p]
+	return ok
+}
+
 // CanTransition reports whether a node may move from one phase to another.
 // Quarantine can only be left through BurnIn, so a released node must pass
 // its checks again before it is schedulable.

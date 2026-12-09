@@ -178,6 +178,10 @@ func Install(o InstallOptions) error {
 	if err := os.Chown(o.Config.PKIDir, 0, gid); err != nil {
 		return err
 	}
+	// Installs from before the boot CA key was root-only.
+	if err := os.Chown(filepath.Join(o.Config.PKIDir, pki.BootCAKeyFile), 0, 0); err == nil {
+		os.Chmod(filepath.Join(o.Config.PKIDir, pki.BootCAKeyFile), 0o600)
+	}
 	if len(wrote) > 0 {
 		logf("wrote the cluster PKI in %s", o.Config.PKIDir)
 	}

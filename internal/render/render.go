@@ -85,23 +85,49 @@ type Renderer struct {
 	Nix        Nix
 }
 
-// Output is one node's rendered overlays.
+// Output is one node's rendered overlays. Content shared by several
+// nodes (a cluster-wide /etc/hosts) is the same slice in each Output.
 type Output struct {
 	Manifest overlay.Manifest
 	Content  map[string][]byte // digest → bytes
 	Warnings []string
+
+	pass *pass
 }
 
 func (o *Output) put(p string, e overlay.Entry, data []byte, from string) {
+	o.putSum(p, e, data, "", from)
+}
+
+// putSum is put with data's digest already known ("" to compute it).
+func (o *Output) putSum(p string, e overlay.Entry, data []byte, sum, from string) {
 	if old, ok := o.Manifest.Entries[p]; ok && old.Overlay != from {
 		o.Warnings = append(o.Warnings, fmt.Sprintf("%s: overlay %s replaces %s", p, from, old.Overlay))
 	}
 	e.Overlay = from
 	if e.Kind == overlay.KindFile {
-		e.Digest = overlay.Digest(data)
+		e.Digest = sum
+		if sum == "" {
+			e.Digest = overlay.Digest(data)
+		}
+		if o.pass != nil {
+			if have, ok := o.pass.content[e.Digest]; ok {
+				data = have
+			} else {
+				o.pass.content[e.Digest] = data
+			}
+		}
 		o.Content[e.Digest] = data
 	}
 	o.Manifest.Entries[p] = e
+}
+
+// pass is the state of one Render call: what is the same for every node
+// is read, parsed and rendered once.
+type pass struct {
+	content   map[string][]byte // digest → the one copy of those bytes
+	templates map[string]*templateOverlay
+	secrets   map[string][]byte
 }
 
 // Engine of an overlay.
@@ -195,20 +221,30 @@ func (r *Renderer) Render(class v1.NodeClass, nodes []Node, cl Cluster) (map[str
 		}
 	}
 
+	ps := &pass{content: map[string][]byte{}, templates: map[string]*templateOverlay{}, secrets: map[string][]byte{}}
+	for _, s := range srcs {
+		if s.Engine == EngineTemplate {
+			t, err := r.loadTemplate(s, cl)
+			if err != nil {
+				return nil, err
+			}
+			ps.templates[s.Name] = t
+		}
+	}
 	out := map[string]*Output{}
 	for _, n := range nodes {
-		o := &Output{Manifest: overlay.Manifest{Entries: map[string]overlay.Entry{}}, Content: map[string][]byte{}}
+		o := &Output{Manifest: overlay.Manifest{Entries: map[string]overlay.Entry{}}, Content: map[string][]byte{}, pass: ps}
 		nixDone := false
 		for _, s := range srcs {
 			var err error
 			switch {
 			case s.Engine == EngineTemplate:
-				err = r.template(s, n, class, cl, o)
+				err = r.template(ps.templates[s.Name], n, class, cl, o)
 			case !nixDone:
 				// All nix overlays are one module set, layered at the
 				// position of the first.
 				nixDone = true
-				err = r.nixApply(nixMods, nixOut[n.Name], o)
+				err = r.nixApply(nixMods, nixOut[n.Name], o, ps)
 			}
 			if err != nil {
 				return nil, fmt.Errorf("node %s: %w", n.Name, err)
@@ -263,7 +299,19 @@ func (m Meta) apply(e *overlay.Entry) error {
 	return nil
 }
 
-func (r *Renderer) secret(name string) ([]byte, error) {
+// secret reads a secret once per render.
+func (r *Renderer) secret(name string, ps *pass) ([]byte, error) {
+	if b, ok := ps.secrets[name]; ok {
+		return b, nil
+	}
+	b, err := r.readSecret(name)
+	if err == nil {
+		ps.secrets[name] = b
+	}
+	return b, err
+}
+
+func (r *Renderer) readSecret(name string) ([]byte, error) {
 	if !validName(name) {
 		return nil, fmt.Errorf("invalid secret name %q", name)
 	}

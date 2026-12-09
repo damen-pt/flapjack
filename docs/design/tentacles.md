@@ -128,9 +128,16 @@ DHCP and an OS renewing its lease don't open a window. A TPM-resident CSR
 key is not built yet.
 
 The node generates its key locally, and only the CSR crosses the network.
-The tentacle can see enrollment requests but can't use them: the ticket is
-single-use and the head binds it to the node's MAC. A tentacle can't
-enroll a node from another rack.
+The tentacle can see enrollment requests but can't use them. The ticket
+itself never crosses it: the agent sends the ticket's public half and an
+HMAC, keyed with the ticket's secret half, over its node, MAC, CSR and
+seal key. The head recomputes the secret half from the public one, so a
+tentacle that swaps in its own CSR or seal key (to take the node's
+identity and have its secrets sealed to itself) fails the proof. The
+ticket is also single-use and bound to the node's MAC. A tentacle can't
+enroll a node from another rack. (With `tentacleDHCP`, the tentacle
+relays the node's script, ticket included, so it is trusted with its
+rack's identities; see Trust below.)
 
 Renewal uses the same endpoint. A node holding a valid certificate sends a
 CSR over mTLS, and the head reissues for the same identity, with no
@@ -344,7 +351,7 @@ iPXE ──HTTPS──► tentacle: kernel, initrd; dracut: root filesystem
 |---|---|
 | A tentacle dies | Its rack keeps running what it has. Agents retry with backoff. A replacement tentacle with the same certificate takes over with no state to restore, since it rebuilds its cache from the first watch. |
 | The head is unreachable | Tentacles keep serving their last snapshot, and a DHCP tentacle keeps answering leases from it. Running nodes are unaffected; switches wait. A rebooting node can't get its script (the head writes it and issues the ticket), so it waits until the head is back. |
-| A tentacle is compromised | It can withhold or delay updates for its rack, and see that rack's overlay content, but not its secrets, which it only ever holds sealed to their node (HPKE to a key each node makes at enrollment). To read a node's secrets it must race that node's next boot for its ticket, which revokes the real node's certificate and fails its enrollment, loudly. It can't forge generations, enroll nodes outside its rack, or read other racks' content. It can't alter its rack's kernels, initrds, root filesystems or scripts either: they're signed by the head and checked by iPXE and the initrd (signed boot). With `tentacleDHCP` it serves its rack's iPXE binary, which nothing checks without UEFI Secure Boot. |
+| A tentacle is compromised | It can withhold or delay updates for its rack, and see that rack's overlay content, but not its secrets, which it only ever holds sealed to their node (HPKE to a key each node makes at enrollment). It never holds a node's ticket (agents send a proof bound to their own keys), so it cannot enroll as a node or have a node's secrets sealed to itself, except with `tentacleDHCP`, where it relays the rack's scripts and so their tickets. It can't forge generations, enroll nodes outside its rack, or read other racks' content. It can't alter its rack's kernels, initrds, root filesystems or scripts either: they're signed by the head and checked by iPXE and the initrd (signed boot). With `tentacleDHCP` it serves its rack's iPXE binary, which nothing checks without UEFI Secure Boot. |
 | A node is compromised | It gets its own content and nothing else. Its certificate expires within 24 h unless renewed, and the head can stop renewing. |
 
 ## Single-head fixes made alongside

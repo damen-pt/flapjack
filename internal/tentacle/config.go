@@ -164,12 +164,17 @@ func Serve(ctx context.Context, c Config, logw io.Writer) error {
 		return err
 	}
 	logf := func(format string, args ...any) { fmt.Fprintf(logw, format+"\n", args...) }
-	cert, err := pki.FileCert(c.Cert, c.Key)
-	if err != nil {
+	if _, err := pki.FileCert(c.Cert, c.Key); err != nil {
 		return fmt.Errorf("tentacle certificate: %w", err)
 	}
+	// The identity an admin installed, or the one this tentacle renewed
+	// itself through the head, whichever lasts longer.
+	renewed := [2]string{filepath.Join(c.DataDir, "identity", "tentacle.pem"), filepath.Join(c.DataDir, "identity", "tentacle.key")}
+	cert := pki.Newest([2]string{c.Cert, c.Key}, renewed)
 	want := pki.Identity{Role: pki.Tentacle, Name: c.Rack}
-	if id, err := pki.IdentityOf(cert().Leaf); err != nil || id != want {
+	if cur := cert(); cur == nil || cur.Leaf == nil {
+		return fmt.Errorf("%s: no usable certificate", c.Cert)
+	} else if id, err := pki.IdentityOf(cur.Leaf); err != nil || id != want {
 		return fmt.Errorf("%s is for %v, not %s", c.Cert, id, want)
 	}
 	pool, err := pki.LoadPool(c.CA)
@@ -250,6 +255,7 @@ func Serve(ctx context.Context, c Config, logw io.Writer) error {
 	}
 	logf("tentacle %s: following %s", c.Rack, c.Head)
 	go t.Run(ctx)
+	go t.renewLoop(ctx, cert, renewed)
 	select {
 	case <-ctx.Done():
 		return nil
