@@ -46,8 +46,9 @@ type Store struct {
 
 	// Indexes over st.Nodes, rebuilt on load and kept current by writes:
 	// boot and agent requests look nodes up by MAC and IP on every call.
-	byMAC map[string]string // lower-case MAC -> node
-	byIP  map[string]string
+	byMAC  map[string]string // lower-case MAC -> node
+	byIP   map[string]string
+	byRack map[string]map[string]bool // rack -> its nodes
 
 	// AgentFlush is how long agent reports may wait before the state file
 	// is written (default 2s). Reports are soft state that agents repeat,
@@ -141,13 +142,17 @@ func (s *Store) load() error {
 }
 
 func (s *Store) reindex() {
-	s.byMAC, s.byIP = map[string]string{}, map[string]string{}
+	s.byMAC, s.byIP, s.byRack = map[string]string{}, map[string]string{}, map[string]map[string]bool{}
 	for _, n := range s.st.Nodes {
 		s.index(n)
 	}
 }
 
 func (s *Store) index(n v1.Node) {
+	if s.byRack[n.Rack] == nil {
+		s.byRack[n.Rack] = map[string]bool{}
+	}
+	s.byRack[n.Rack][n.Name] = true
 	for _, i := range n.Interfaces {
 		if i.MAC != "" {
 			s.byMAC[strings.ToLower(i.MAC)] = n.Name
@@ -159,6 +164,7 @@ func (s *Store) index(n v1.Node) {
 }
 
 func (s *Store) unindex(n v1.Node) {
+	delete(s.byRack[n.Rack], n.Name)
 	for _, i := range n.Interfaces {
 		if k := strings.ToLower(i.MAC); i.MAC != "" && s.byMAC[k] == n.Name {
 			delete(s.byMAC, k)
@@ -318,6 +324,18 @@ func (s *Store) Nodes(phase v1.Phase) []v1.Node {
 	return out
 }
 
+// NodesInRack returns rack's nodes sorted by name, without copying the
+// rest of the cluster: tentacles ask for their rack on every change.
+func (s *Store) NodesInRack(rack string) []v1.Node {
+	defer s.rlock()()
+	out := make([]v1.Node, 0, len(s.byRack[rack]))
+	for name := range s.byRack[rack] {
+		out = append(out, s.st.Nodes[name])
+	}
+	slices.SortFunc(out, func(a, b v1.Node) int { return cmp.Compare(a.Name, b.Name) })
+	return out
+}
+
 func (s *Store) Node(name string) (v1.Node, error) {
 	defer s.rlock()()
 	n, ok := s.st.Nodes[name]
@@ -417,10 +435,15 @@ func (s *Store) PutNode(n v1.Node) error {
 		if old, ok := s.st.Nodes[n.Name]; ok {
 			n.Status = old.Status
 		} else {
-			// Identity is earned at enrollment, never declared in a spec.
-			n.Status.CertsFrom, n.Status.SealKey = time.Time{}, nil
+			// Status is reported, never declared: a new node may name the
+			// phase it starts in, nothing else (identity is earned at
+			// enrollment, health by reports).
+			n.Status = v1.NodeStatus{Phase: n.Status.Phase}
 			if n.Status.Phase == "" {
 				n.Status.Phase = v1.PhaseDiscovered
+			}
+			if !v1.ValidPhase(n.Status.Phase) {
+				return fmt.Errorf("node %s: unknown phase %q", n.Name, n.Status.Phase)
 			}
 		}
 		s.putNode(n)

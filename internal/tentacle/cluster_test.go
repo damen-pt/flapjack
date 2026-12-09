@@ -269,7 +269,11 @@ func newCluster(t *testing.T, mgmtBps, clusterBps float64, nodeTTL time.Duration
 			Flush:     100 * time.Millisecond, Watch: 30 * time.Second, Logf: t.Logf}
 		serveTLS(t, tn.host, strings.TrimPrefix(tn.mgmt, "https://"), pki.ServerConfig(pki.Static(tn.cert), c.ca.Pool, tn.t.AllowNode, true), tn.t.AgentHandler())
 		serveTLS(t, tn.host, strings.TrimPrefix(tn.data, "https://"), pki.ServerConfig(pki.Static(tn.cert), c.ca.Pool, tn.t.AllowNode, false), tn.t.ArtifactHandler())
-		go tn.t.Run(ctx)
+		ran := make(chan struct{})
+		go func() { tn.t.Run(ctx); close(ran) }()
+		// Cleanups run last-in first-out: this one waits for the tentacle,
+		// after the cancel registered later has stopped it.
+		t.Cleanup(func() { cancel(); <-ran })
 		c.tents[rack] = tn
 	}
 

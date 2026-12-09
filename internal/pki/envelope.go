@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,6 +66,8 @@ func (s *Signer) Sign(node string, n int, d string) Envelope {
 		if b, err := os.ReadFile(s.Floor); err == nil {
 			if f, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); err == nil {
 				s.last, s.floor = f, f
+			} else {
+				fmt.Fprintf(os.Stderr, "generation signing: %s is unreadable (%v); issue times follow the clock\n", s.Floor, err)
 			}
 		}
 	}
@@ -75,8 +78,7 @@ func (s *Signer) Sign(node string, n int, d string) Envelope {
 		// Persist a bound ahead of t before using t. If the write fails,
 		// signing still works; only a restart with a clock behind t loses.
 		next := t + floorStep
-		tmp := s.Floor + ".tmp"
-		if err := os.WriteFile(tmp, []byte(strconv.FormatInt(next, 10)+"\n"), 0o600); err == nil && os.Rename(tmp, s.Floor) == nil {
+		if writeSynced(s.Floor, []byte(strconv.FormatInt(next, 10)+"\n")) == nil {
 			s.floor = next
 		}
 	}
@@ -115,6 +117,35 @@ func (e Envelope) Fresh(newest int64) error {
 	if e.Issued < newest {
 		return fmt.Errorf("%w: issued %s, newest seen %s", ErrReplayed,
 			time.Unix(0, e.Issued).UTC().Format(time.RFC3339Nano), time.Unix(0, newest).UTC().Format(time.RFC3339Nano))
+	}
+	return nil
+}
+
+// writeSynced replaces path durably: a crash leaves the old content or
+// the new, never an empty file (which would lose the floor).
+func writeSynced(path string, b []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		d.Sync()
+		d.Close()
 	}
 	return nil
 }

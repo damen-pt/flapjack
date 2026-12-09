@@ -34,6 +34,8 @@ type Applier struct {
 	Pristine fs.FS
 	// Chown sets ownership on written paths. It requires root.
 	Chown bool
+
+	dirOK map[string]error // checkDir's answers during one Apply or Verify
 }
 
 // Skip records a path the applier deliberately left alone.
@@ -65,6 +67,7 @@ func (r *Result) hook(cmds []string) {
 // idempotent: re-running it after a failure picks up where it stopped.
 func (a *Applier) Apply(old, new Manifest) (Result, error) {
 	var res Result
+	a.dirOK = map[string]error{}
 	if err := old.Validate(); err != nil {
 		return res, fmt.Errorf("previous manifest: %w", err)
 	}
@@ -89,11 +92,19 @@ func (a *Applier) Apply(old, new Manifest) (Result, error) {
 		}
 	}
 	for _, d := range new.Exclusive {
+		if err := a.checkDir(rel(d), 0); err != nil {
+			res.Skipped = append(res.Skipped, Skip{d, "not pruned: " + err.Error()})
+			continue
+		}
 		extra, err := a.unmanaged(d, new)
 		if err != nil {
 			return res, fmt.Errorf("prune %s: %w", d, err)
 		}
 		for _, p := range extra {
+			if err := a.checkDir(path.Dir(rel(p)), 0); err != nil {
+				res.Skipped = append(res.Skipped, Skip{p, "not pruned: " + err.Error()})
+				continue
+			}
 			if err := a.Root.RemoveAll(rel(p)); err != nil {
 				return res, fmt.Errorf("prune %s: %w", p, err)
 			}
@@ -105,6 +116,10 @@ func (a *Applier) Apply(old, new Manifest) (Result, error) {
 
 func (a *Applier) remove(p string, old Entry, res *Result) error {
 	r := rel(p)
+	if err := a.checkDir(path.Dir(r), 0); err != nil {
+		res.Skipped = append(res.Skipped, Skip{p, "not removed: " + err.Error()})
+		return nil
+	}
 	fi, err := a.Root.Lstat(r)
 	exists := err == nil
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -194,6 +209,10 @@ func (a *Applier) restore(r string, cur fs.FileInfo) (bool, error) {
 
 func (a *Applier) ensure(p string, e Entry, prev *Entry, res *Result) error {
 	r := rel(p)
+	if err := a.checkDir(path.Dir(r), 0); err != nil {
+		res.Skipped = append(res.Skipped, Skip{p, "not written: " + err.Error()})
+		return nil
+	}
 	fi, err := a.Root.Lstat(r)
 	exists := err == nil
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -290,12 +309,17 @@ type Drift struct {
 // Seed-policy paths are owned by the node and never reported.
 func (a *Applier) Verify(m Manifest) ([]Drift, error) {
 	var drift []Drift
+	a.dirOK = map[string]error{}
 	for _, p := range slices.Sorted(maps.Keys(m.Entries)) {
 		e := m.Entries[p]
 		if e.policy() == PolicySeed {
 			continue
 		}
 		r := rel(p)
+		if err := a.checkDir(path.Dir(r), 0); err != nil {
+			drift = append(drift, Drift{p, e.policy(), "not managed: " + err.Error()})
+			continue
+		}
 		fi, err := a.Root.Lstat(r)
 		if errors.Is(err, fs.ErrNotExist) {
 			drift = append(drift, Drift{p, e.policy(), "missing"})
@@ -551,3 +575,88 @@ func owner(fi fs.FileInfo) (uid, gid int, ok bool) {
 }
 
 func rel(p string) string { return strings.TrimPrefix(p, "/") }
+
+// checkDir refuses to reach dir (a managed path's parent) through any
+// directory that someone other than the agent's user could change. The
+// agent's root is the node's whole filesystem, so os.Root confines
+// nothing: a user who controls a directory on the way could swap the
+// entry below it for a symlink and aim the agent's write, chmod or delete
+// anywhere (/home/alice/.ssh -> ../../root/.ssh). So every directory that
+// holds a component of the path must be owned by the agent's user and
+// not writable by group or others, and every symlink on the way must lead
+// somewhere reached the same way. dir itself may belong to anyone (a
+// service's /etc/munge): the agent only replaces entries in it atomically
+// (a fresh temporary file renamed over the name) and changes metadata
+// through a descriptor it checked. Missing directories are fine: the
+// agent creates them.
+func (a *Applier) checkDir(dir string, depth int) error {
+	if dir == "." || dir == "" {
+		return nil
+	}
+	if a.dirOK == nil {
+		a.dirOK = map[string]error{}
+	}
+	if err, ok := a.dirOK[dir]; ok {
+		return err
+	}
+	err := func() error {
+		if depth > 16 {
+			return fmt.Errorf("/%s: too many levels of symbolic links", dir)
+		}
+		parent := path.Dir(dir)
+		if err := a.checkDir(parent, depth); err != nil {
+			return err
+		}
+		if err := a.trusted(parent); err != nil {
+			return err
+		}
+		fi, err := a.Root.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink == 0 {
+			return nil
+		}
+		target, err := a.Root.Readlink(dir)
+		if err != nil {
+			return err
+		}
+		t := path.Join(parent, target)
+		if path.IsAbs(target) {
+			t = strings.TrimPrefix(path.Clean(target), "/")
+		}
+		if t == ".." || strings.HasPrefix(t, "../") {
+			return fmt.Errorf("/%s leads outside the root", dir)
+		}
+		return a.checkDir(t, depth+1)
+	}()
+	a.dirOK[dir] = err
+	return err
+}
+
+// trusted reports whether only the agent's user can change the entries
+// of directory dir (reached safely).
+func (a *Applier) trusted(dir string) error {
+	fi, err := a.Root.Stat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return nil // writing below it fails on its own
+	}
+	name := "/" + dir
+	if dir == "." {
+		name = "/"
+	}
+	if uid, _, ok := owner(fi); ok && uid != os.Geteuid() {
+		return fmt.Errorf("unsafe parent directory %s: owned by uid %d", name, uid)
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("unsafe parent directory %s: writable by group or others", name)
+	}
+	return nil
+}

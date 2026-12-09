@@ -96,7 +96,8 @@ func (x Nix) eval(mods []Source, class v1.NodeClass, nodes []Node, cl Cluster) (
 
 	timeout := x.Timeout
 	if timeout == 0 {
-		timeout = 2 * time.Minute
+		// evalModules runs once per node: a big class needs longer.
+		timeout = 2*time.Minute + time.Duration(len(nodes))*20*time.Millisecond
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -128,7 +129,7 @@ func (x Nix) eval(mods []Source, class v1.NodeClass, nodes []Node, cl Cluster) (
 }
 
 // nixApply layers one node's nix result onto o.
-func (r *Renderer) nixApply(mods []Source, res nixResult, o *Output) error {
+func (r *Renderer) nixApply(mods []Source, res nixResult, o *Output, ps *pass) error {
 	name := mods[0].Name
 	if len(mods) > 1 {
 		var names []string
@@ -158,7 +159,7 @@ func (r *Renderer) nixApply(mods []Source, res nixResult, o *Output) error {
 			content, set = b, set+1
 		}
 		if f.Secret != nil {
-			b, err := r.secret(*f.Secret)
+			b, err := r.secret(*f.Secret, ps)
 			if err != nil {
 				return fmt.Errorf("overlay %s: %s: %w", name, p, err)
 			}

@@ -321,6 +321,13 @@ power state over Redfish:
 "bmc": { "user": "admin", "passwordFile": "/etc/flapjack/secrets/bmc-password", "ca": "/etc/flapjack/bmc-ca.pem", "poll": "15s" }
 ```
 
+Prefer a credential per BMC: set a node's `bmc.credentialRef` to a file
+name in `bmc.credentialsDir` (default `/etc/flapjack/bmc`, readable by the
+`flapjackd` group), holding the password, or the user and password on two
+lines. Nodes without one use `passwordFile`. With one shared password,
+every BMC the head polls learns it, so one compromised BMC gives power
+and firmware control of all of them.
+
 When a BMC reports a node going from off to on, the head opens its window.
 When the BMC is unreachable or the head is just starting (after a site
 outage, say), the head opens the window only if the BMC reports the node on
@@ -932,7 +939,7 @@ flapjack events --type overlay.,boot.dhcp
 
 | Type | Meaning |
 |---|---|
-| `boot.dhcp` | A node was given its address |
+| `boot.dhcp` | A booting node was given its address and boot file (a running node renewing its lease is not recorded) |
 | `boot.unknown` | DHCP from a MAC no node has (at most every 10 minutes per MAC) |
 | `boot.script` | A node fetched its boot script and is booting an image |
 | `boot.waiting` | A node is waiting: no class, no image, or image not built |
@@ -1199,8 +1206,16 @@ files change, so re-issuing one (every 30 days by default) needs no restart.
 Nodes whose `rack` is listed boot with `flapjack.tentacle=`, `flapjack.rack=`
 and a boot ticket on their command line. Their agent generates a key,
 enrolls through the tentacle, keeps the certificate in RAM, and renews it
-at half its lifetime (`nodeCertTTL`, default 24h). Removing a rack from
-`tentacles` cuts its tentacle off at the next request.
+at half its lifetime (`nodeCertTTL`, default 24h). A node whose
+certificate ran out while the head (or its tentacle) was unreachable
+renews it when it is back, for up to 14 days, instead of needing a
+reboot. Removing a rack from `tentacles` cuts its tentacle off at the
+next request.
+
+A tentacle renews its own certificate through the head at two thirds of
+its life (30 days each time), into `/var/lib/flapjack-tentacle/identity`,
+and serves whichever certificate lasts longer, so a rack never loses its
+relay to an expired certificate. Delisting the rack stops its renewals.
 
 **Check it:**
 
@@ -1329,6 +1344,7 @@ These ship in the same binary:
 | `pki init [--boot-address A,…]` | root | Create the cluster CA and keys (idempotent) |
 | `pki issue tentacle RACK [--out D] [--ttl T]` | root | Certificate for a tentacle |
 | `pki issue admin NAME [--out D] [--ttl T]` | root | Admin certificate for the API |
+| `pki renew [--within D] [--force]` | root | Re-issue the head's `head.pem`, `admin.pem` and `boot.pem` before they end (they last a year; the head logs and records `pki.expiring` daily from 30 days out). No restart needed |
 | `pki show CERT` | anyone | A certificate's identity, hosts and expiry |
 
 API commands accept `--api URL`, `--token-file FILE` and `--cert-dir DIR`
@@ -1351,7 +1367,7 @@ API commands accept `--api URL`, `--token-file FILE` and `--cert-dir DIR`
 | `/etc/flapjack/tentacle.json`, `/etc/flapjack/tentacle/` | root, on tentacles | Tentacle config, certificate (key 0600) and CA |
 | `/var/lib/flapjack/artifacts/` | flapjackd | Staged-artifact chunks tentacles pre-warm from |
 | `/var/lib/flapjack/state.json` | flapjackd | Classes, nodes, status |
-| `/var/lib/flapjack/events.jsonl` | flapjackd | Event timeline |
+| `/var/lib/flapjack/events.jsonl` | flapjackd | Event timeline; at 256 MiB it moves to `events.jsonl.1` (replacing the older one) and both are queried |
 | `/var/lib/flapjack/generations/` | flapjackd | Per-node generations |
 | `/var/lib/flapjack/content/` | flapjackd | Rendered overlay content, by digest |
 | `/var/lib/flapjack/images/` | root | Image versions and current links |

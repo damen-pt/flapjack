@@ -60,13 +60,39 @@ func (c *Credentials) Unseal(d string, blob []byte) ([]byte, error) {
 	return pki.Unseal(k, c.Node, d, blob)
 }
 
-// Certificate is the current certificate, or nil before enrollment. Use
-// it as the TLS client certificate source.
+// Certificate is the TLS client certificate: the current one, or nil
+// before enrollment or once it has expired (the handshake then goes
+// without one, so an expired node can still reach the enroll route to
+// renew within server.RenewGrace).
 func (c *Credentials) Certificate() *tls.Certificate {
+	cur := c.current()
+	if cur == nil || time.Now().After(cur.Leaf.NotAfter) {
+		return nil
+	}
+	return cur
+}
+
+// Leaf is the current certificate, expired or not, or nil.
+func (c *Credentials) Leaf() *x509.Certificate {
+	if cur := c.current(); cur != nil {
+		return cur.Leaf
+	}
+	return nil
+}
+
+func (c *Credentials) current() *tls.Certificate {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.cert
 }
+
+// EnrollError is a refused enrollment or renewal.
+type EnrollError struct {
+	Code int
+	Msg  string
+}
+
+func (e *EnrollError) Error() string { return e.Msg }
 
 // Enroll obtains the first certificate with a single-use boot ticket, and
 // gives the head a new seal key for this node's secrets.
@@ -75,14 +101,18 @@ func (c *Credentials) Enroll(ctx context.Context, mac, ticket string) error {
 	if err != nil {
 		return err
 	}
-	return c.request(ctx, seal, func(csr []byte) server.EnrollRequest {
-		return server.EnrollRequest{Node: c.Node, MAC: mac, Ticket: ticket, CSR: csr, SealKey: seal.PublicKey().Bytes()}
+	return c.request(ctx, seal, func(csr []byte) (server.EnrollRequest, error) {
+		req := server.EnrollRequest{Node: c.Node, MAC: mac, CSR: csr, SealKey: seal.PublicKey().Bytes()}
+		// Only the ticket's public half and a proof bound to this CSR and
+		// seal key leave the node: the tentacle relaying this cannot reuse
+		// the ticket for a key of its own.
+		return req, req.Prove(ticket)
 	})
 }
 
 // Renew replaces the certificate, proving possession of the current one.
 func (c *Credentials) Renew(ctx context.Context) error {
-	cur := c.Certificate()
+	cur := c.current()
 	if cur == nil {
 		return errors.New("not enrolled")
 	}
@@ -90,19 +120,23 @@ func (c *Credentials) Renew(ctx context.Context) error {
 	if !ok {
 		return errors.New("current key is not Ed25519")
 	}
-	return c.request(ctx, nil, func(csr []byte) server.EnrollRequest {
-		return server.EnrollRequest{Node: c.Node, CSR: csr, Cert: cur.Leaf.Raw, Proof: ed25519.Sign(key, server.RenewMessage(csr))}
+	return c.request(ctx, nil, func(csr []byte) (server.EnrollRequest, error) {
+		return server.EnrollRequest{Node: c.Node, CSR: csr, Cert: cur.Leaf.Raw, Proof: ed25519.Sign(key, server.RenewMessage(csr))}, nil
 	})
 }
 
 // request enrolls or renews; seal is the seal key a ticket enrollment
 // registered, nil to keep the current one.
-func (c *Credentials) request(ctx context.Context, seal hpke.PrivateKey, build func(csr []byte) server.EnrollRequest) error {
+func (c *Credentials) request(ctx context.Context, seal hpke.PrivateKey, build func(csr []byte) (server.EnrollRequest, error)) error {
 	key, csr, err := pki.NewKey()
 	if err != nil {
 		return err
 	}
-	body, _ := json.Marshal(build(csr))
+	er, err := build(csr)
+	if err != nil {
+		return err
+	}
+	body, _ := json.Marshal(er)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Server+"/agent/v1/enroll", bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -115,13 +149,13 @@ func (c *Credentials) request(ctx context.Context, seal hpke.PrivateKey, build f
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("enroll: %s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return &EnrollError{Code: resp.StatusCode, Msg: fmt.Sprintf("enroll: %s: %s", resp.Status, strings.TrimSpace(string(b)))}
 	}
-	var er server.EnrollResponse
-	if err := json.NewDecoder(resp.Body).Decode(&er); err != nil {
+	var out server.EnrollResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return err
 	}
-	leaf, err := pki.ParseCert(er.Cert)
+	leaf, err := pki.ParseCert(out.Cert)
 	if err != nil {
 		return err
 	}
@@ -151,7 +185,7 @@ func (c *Credentials) request(ctx context.Context, seal hpke.PrivateKey, build f
 // retrying failures every tenth of a lifetime.
 func (c *Credentials) Run(ctx context.Context) {
 	for {
-		cur := c.Certificate()
+		cur := c.current()
 		if cur == nil {
 			return
 		}
@@ -170,7 +204,7 @@ func (c *Credentials) Run(ctx context.Context) {
 			if c.Logf != nil {
 				c.Logf("certificate renewal: %v", err)
 			}
-			sleep(ctx, max(life/10, time.Second))
+			sleep(ctx, jitter(max(min(life/10, 5*time.Minute), time.Second)))
 		}
 	}
 }
@@ -219,7 +253,9 @@ func (c *Credentials) Load() bool {
 	if id, err := pki.IdentityOf(cert.Leaf); err != nil || id != (pki.Identity{Role: pki.Node, Name: c.Node}) {
 		return false
 	}
-	if time.Until(cert.Leaf.NotAfter) < time.Minute {
+	// An expired certificate is still worth loading within the renewal
+	// grace: Run renews it at once, and no ticket is needed.
+	if time.Since(cert.Leaf.NotAfter) > server.RenewGrace-time.Hour {
 		return false
 	}
 	// Without its seal key the node could not open its secrets: enroll
@@ -259,7 +295,8 @@ func (c *Credentials) Ensure(ctx context.Context, mac, ticket string) error {
 			return nil
 		}
 		// A refused ticket will not get better by retrying.
-		if strings.Contains(err.Error(), "403") {
+		var ee *EnrollError
+		if errors.As(err, &ee) && ee.Code == http.StatusForbidden {
 			return err
 		}
 		d := jitter(backoff)
@@ -296,7 +333,7 @@ func Rebooting() bool {
 // the node's key: a tentacle relays it, and the head opens the node's
 // boot window only for a notice the node signed.
 func (c *Credentials) AnnounceReboot(ctx context.Context) error {
-	cur := c.Certificate()
+	cur := c.current()
 	if cur == nil {
 		return errors.New("not enrolled")
 	}

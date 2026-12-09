@@ -63,13 +63,13 @@ func TestRevokeCutsOffNodeCertificates(t *testing.T) {
 	log, _ := events.Open(filepath.Join(dir, "events.jsonl"))
 	t.Cleanup(func() { log.Close() })
 	s, _ := store.Open(filepath.Join(dir, "state.json"), log)
-	s.PutNode(v1.Node{Name: "n1"})
+	s.PutNode(v1.Node{Name: "n1", Rack: "r1"})
 	var revoked []string
 	api := &Server{Store: s, RequireCert: true, Tokens: map[string]Principal{
 		HashToken("root-token"): {Name: "root", Role: Admin, Cert: "root"},
 		HashToken("ops-token"):  {Name: "alice", Role: Operator},
 		HashToken("n1-token"):   {Name: "n1-agent", Role: Operator, Node: "n1"},
-	}, Revoked: func(n string) { revoked = append(revoked, n) }}
+	}, Changed: func(racks ...string) { revoked = append(revoked, racks...) }}
 	head, _ := ca.Issue(pki.Identity{Role: pki.Head, Name: "head"}, time.Hour)
 	srv := httptest.NewUnstartedServer(api.Handler())
 	srv.TLS = pki.ServerConfig(pki.Static(head), ca.Pool, pki.AnyOf(pki.Admin, pki.Node), true)
@@ -117,7 +117,7 @@ func TestRevokeCutsOffNodeCertificates(t *testing.T) {
 	if code := as(fresh, "POST", "/v1/nodes/n1/health", "n1-token", health); code == 401 || code == 403 {
 		t.Errorf("node token with a certificate issued after: %d", code)
 	}
-	if len(revoked) != 1 || revoked[0] != "n1" {
+	if len(revoked) != 1 || revoked[0] != "r1" {
 		t.Errorf("relays told: %v", revoked)
 	}
 	if evs, _ := log.Query(events.Filter{Types: []string{"pki.revoked"}}); len(evs) != 1 || evs[0].Actor != "root" || evs[0].Message != "stolen" {

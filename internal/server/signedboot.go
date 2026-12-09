@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -115,6 +116,19 @@ func (s *BootSigner) sign(version string) (map[string][]byte, string, error) {
 		return nil, "", err
 	}
 	defer fh.Close()
+	// image build recorded the digest; trust it if the file is the size it
+	// recorded (it is as trustworthy as the kernel and initrd signed here),
+	// so the first boot of a new image does not wait on hashing gigabytes.
+	if b, err := s.Images.ReadFile(version + "/image.json"); err == nil {
+		var info struct {
+			Rootfs string `json:"rootfs"`
+			Size   int64  `json:"size"`
+		}
+		if fi, err := fh.Stat(); err == nil && json.Unmarshal(b, &info) == nil &&
+			strings.HasPrefix(info.Rootfs, "sha256:") && len(info.Rootfs) == 71 && info.Size == fi.Size() {
+			return sigs, info.Rootfs, nil
+		}
+	}
 	h := sha256.New()
 	if _, err := io.Copy(h, fh); err != nil {
 		return nil, "", err

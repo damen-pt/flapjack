@@ -255,6 +255,11 @@ func NewKey() (ed25519.PrivateKey, []byte, error) {
 // Verify checks cert chains to roots, is valid now and usable for usage,
 // and returns its identity.
 func Verify(roots *x509.CertPool, chain []*x509.Certificate, usage x509.ExtKeyUsage) (Identity, error) {
+	return VerifyAt(roots, chain, usage, time.Time{})
+}
+
+// VerifyAt is Verify as of at (now if zero).
+func VerifyAt(roots *x509.CertPool, chain []*x509.Certificate, usage x509.ExtKeyUsage, at time.Time) (Identity, error) {
 	if len(chain) == 0 {
 		return Identity{}, errors.New("no certificate")
 	}
@@ -262,7 +267,7 @@ func Verify(roots *x509.CertPool, chain []*x509.Certificate, usage x509.ExtKeyUs
 	for _, c := range chain[1:] {
 		inter.AddCert(c)
 	}
-	if _, err := chain[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{usage}}); err != nil {
+	if _, err := chain[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{usage}, CurrentTime: at}); err != nil {
 		return Identity{}, err
 	}
 	return IdentityOf(chain[0])

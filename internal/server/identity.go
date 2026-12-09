@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -67,6 +68,13 @@ func (o *Overlays) enroll(ca *pki.CA, tickets *attest.Tickets, ttl time.Duration
 			return nil, err
 		}
 		got, err := pki.Verify(ca.Pool, []*x509.Certificate{cur}, x509.ExtKeyUsageClientAuth)
+		if err != nil && expiredWithinGrace(cur, time.Now()) {
+			// A node cut off from the head (or its tentacle) past its
+			// certificate's end renews when the head is back, instead of
+			// needing a reboot. Revocation still holds: CertsFrom is checked
+			// below, and the proof needs the certificate's key.
+			got, err = pki.VerifyAt(ca.Pool, []*x509.Certificate{cur}, x509.ExtKeyUsageClientAuth, cur.NotAfter.Add(-time.Second))
+		}
 		if err != nil {
 			return nil, fmt.Errorf("current certificate: %w", err)
 		}
@@ -93,7 +101,10 @@ func (o *Overlays) enroll(ca *pki.CA, tickets *attest.Tickets, ttl time.Duration
 		if err := pki.CheckSealPublicKey(req.SealKey); err != nil {
 			return nil, fmt.Errorf("enrollment needs the node's seal key (is its agent current?): %w", err)
 		}
-		if err := tickets.Redeem(req.Ticket, strings.ToLower(req.MAC)); err != nil {
+		// The ticket's secret half never leaves the node: the proof binds
+		// the ticket to this CSR and seal key, so a relay (a tentacle) that
+		// sees the request cannot swap in its own.
+		if err := tickets.RedeemProof(req.Ticket, req.TicketProof, EnrollBinding(req), strings.ToLower(req.MAC)); err != nil {
 			return nil, err
 		}
 	default:
@@ -131,8 +142,34 @@ func (o *Overlays) enroll(ca *pki.CA, tickets *attest.Tickets, ttl time.Duration
 	}); err != nil {
 		return nil, fmt.Errorf("recording the enrollment: %w", err)
 	}
-	o.Bump() // tentacles learn the new CertsFrom
+	o.Changed(n.Rack) // its tentacle learns the new CertsFrom
 	return cert, nil
+}
+
+// RenewGrace is how long after its end a node certificate may still be
+// renewed (not used for anything else): a control-plane outage longer
+// than a certificate's lifetime must not strand every node until reboot.
+const RenewGrace = 14 * 24 * time.Hour
+
+func expiredWithinGrace(c *x509.Certificate, now time.Time) bool {
+	return now.After(c.NotAfter) && now.Sub(c.NotAfter) < RenewGrace
+}
+
+// EnrollBinding is what a ticket proof binds the ticket to: the node,
+// the MAC, the CSR and the seal key of this enrollment.
+func EnrollBinding(req EnrollRequest) []byte {
+	csr, seal := sha256.Sum256(req.CSR), sha256.Sum256(req.SealKey)
+	b := []byte(req.Node + "\x00" + strings.ToLower(req.MAC) + "\x00")
+	return append(append(b, csr[:]...), seal[:]...)
+}
+
+// Prove sets the request's ticket fields from a boot ticket: its public
+// half and a proof bound to the rest of the request. Set every other
+// field first.
+func (r *EnrollRequest) Prove(ticket string) error {
+	var err error
+	r.Ticket, r.TicketProof, err = attest.Proof(ticket, EnrollBinding(*r))
+	return err
 }
 
 // RebootNotice is an agent's signed announcement that its node is about to

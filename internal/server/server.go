@@ -26,7 +26,6 @@ import (
 	"github.com/damen-pt/flapjack/internal/staging"
 	"github.com/damen-pt/flapjack/internal/store"
 	"github.com/damen-pt/flapjack/internal/tftp"
-	"github.com/damen-pt/flapjack/internal/tlsutil"
 )
 
 // Run serves until ctx is cancelled or a listener fails.
@@ -59,6 +58,7 @@ func Run(ctx context.Context, c Config, log io.Writer) error {
 	if err := readJSON(c.API.Tokens, &tokens); err != nil {
 		return fmt.Errorf("api tokens: %w", err)
 	}
+	tokensFile := c.API.Tokens
 
 	sec, err := loadSecurity(c)
 	if err != nil {
@@ -109,6 +109,10 @@ func Run(ctx context.Context, c Config, log io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
+		switch name {
+		case "http", "https", "agents": // the provisioning network
+			ln = limitPerIP(ln, perIPLimit)
+		}
 		closers = append(closers, srv)
 		go func() {
 			if cfg == nil {
@@ -147,7 +151,9 @@ func Run(ctx context.Context, c Config, log io.Writer) error {
 			return dhcp.Lease{Node: n.Name, IP: net.ParseIP(i.IP), Hostname: n.Name}, true
 		},
 		OnLease: func(l dhcp.Lease, mac net.HardwareAddr, msg byte, file string) {
-			if msg != dhcp.Ack {
+			// Only boot steps: a running node renewing its lease (no boot
+			// file) every half lease would flood the timeline.
+			if msg != dhcp.Ack || file == "" {
 				return
 			}
 			if windows.DHCP {
@@ -288,17 +294,27 @@ func Run(ctx context.Context, c Config, log io.Writer) error {
 	}
 
 	// API: TLS, and a cluster certificate (admin or node) on every request.
-	apiTLS, err := tlsutil.Server(c.API.TLSCert, c.API.TLSKey, c.API.ClientCA)
+	// The certificate is re-read when it changes, like the others, so
+	// rotating it (flapjack pki renew) needs no restart.
+	apiCert, err := pki.FileCert(c.API.TLSCert, c.API.TLSKey)
 	if err != nil {
 		return fmt.Errorf("api: %w", err)
 	}
-	api := &apiserver.Server{Store: st, Tokens: tokens, Overlays: ov, RequireCert: true,
+	clientCAs, err := pki.LoadPool(c.API.ClientCA)
+	if err != nil {
+		return fmt.Errorf("api: %w", err)
+	}
+	apiTLS := &tls.Config{MinVersion: tls.VersionTLS13, ClientCAs: clientCAs, ClientAuth: tls.RequireAndVerifyClientCert,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return apiCert(), nil }}
+	api := &apiserver.Server{Store: st, Tokens: tokens, TokensFile: tokensFile, Overlays: ov, RequireCert: true,
 		ArmBoot: func(node, actor string) error { return windows.Arm(node, "an admin opened it", actor) },
-		Revoked: func(string) { ov.Bump() }}
+		Changed: ov.Changed}
 	if err := serve("api", c.API.Listen, api.Handler(), apiTLS); err != nil {
 		return err
 	}
 	logf("api: listening on https://%s (mTLS)", c.API.Listen)
+
+	go watchExpiry(ctx, c, evlog, logf)
 
 	select {
 	case <-ctx.Done():
@@ -306,6 +322,45 @@ func Run(ctx context.Context, c Config, log io.Writer) error {
 		return nil
 	case err := <-errc:
 		return err
+	}
+}
+
+// expiryWarning is how long before its end a certificate the head
+// depends on is reported, every day, on the log and the timeline.
+const expiryWarning = 30 * 24 * time.Hour
+
+// watchExpiry reports the head's certificates as they near their end:
+// when head.pem ends every agent and tentacle connection fails at once,
+// and when boot.pem ends iPXE cannot boot. flapjack pki renew rotates
+// them; nothing needs a restart.
+func watchExpiry(ctx context.Context, c Config, evlog *events.Log, logf func(string, ...any)) {
+	files := []string{filepath.Join(c.PKIDir, pki.HeadCertFile), filepath.Join(c.PKIDir, pki.BootCertFile),
+		filepath.Join(c.PKIDir, pki.CodeSignCertFile), filepath.Join(c.PKIDir, pki.CACertFile),
+		filepath.Join(c.PKIDir, pki.BootCACertFile), c.API.TLSCert}
+	for {
+		seen := map[string]bool{}
+		for _, f := range files {
+			if seen[f] {
+				continue
+			}
+			seen[f] = true
+			subj, end, soon, ok := pki.Expiring(f, expiryWarning, time.Now())
+			if !ok || !soon {
+				continue
+			}
+			msg := fmt.Sprintf("%s (%s) ends %s: run flapjack pki renew", f, subj, end.Local().Format(time.DateTime))
+			if time.Now().After(end) {
+				msg = fmt.Sprintf("%s (%s) ENDED %s: run flapjack pki renew", f, subj, end.Local().Format(time.DateTime))
+			}
+			logf("pki: %s", msg)
+			evlog.Append(events.Event{Category: events.Admin, Type: "pki.expiring", Actor: "flapjack-server", Message: msg,
+				Data: map[string]string{"file": f, "notAfter": end.UTC().Format(time.RFC3339)}})
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(24 * time.Hour):
+		}
 	}
 }
 

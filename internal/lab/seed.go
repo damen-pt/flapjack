@@ -59,7 +59,10 @@ write_files:
       # Every boot: install the flapjack binary the Mac is serving, then run
       # this VM's lab setup, so it always matches the Mac's build.
       set -e
-      S=http://10.0.2.2:%[4]d
+      # The seed URL QEMU passes in the SMBIOS serial, read at every boot:
+      # this script is written once, and the lab's seed port can change.
+      S=$(sed -n 's|.*;s=\(http://[^/]*\)/.*|\1|p' /sys/class/dmi/id/product_serial 2>/dev/null || true)
+      [ -n "$S" ] || S=http://10.0.2.2:%[4]d
       curl -fsS --retry 5 --retry-connrefused $S/flapjack -o /usr/local/bin/flapjack.new
       chmod 0755 /usr/local/bin/flapjack.new && mv /usr/local/bin/flapjack.new /usr/local/bin/flapjack
       curl -fsS --retry 5 $S/%[5]s -o /usr/local/sbin/fj-setup.new && chmod 0755 /usr/local/sbin/fj-setup.new

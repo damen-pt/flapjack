@@ -65,7 +65,7 @@ func TestInitramfsAddsVerifyModule(t *testing.T) {
 	root := t.TempDir()
 	var dracut []string
 	b := &Builder{Exec: func(name string, args ...string) error {
-		if len(args) > 1 && args[1] == "dracut" {
+		if name == "unshare" && strings.Contains(strings.Join(args, " "), "dracut") {
 			dracut = args
 			os.WriteFile(filepath.Join(root, "tmp", "flapjack-initrd.img"), []byte("initrd"), 0o644)
 		}

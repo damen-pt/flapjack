@@ -21,9 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,7 +70,7 @@ type Tentacle struct {
 	nodes   map[string]*node
 	waiters map[string]chan struct{}
 	ready   chan struct{}
-	pending []server.NodeReport
+	pending map[string]server.AgentReport // node → reports not yet sent, merged
 	kick    chan struct{}
 
 	wanted         []server.BootImage
@@ -127,11 +129,14 @@ func (t *Tentacle) AllowNode(id pki.Identity) bool {
 }
 
 // Run follows the head until ctx ends.
+// It returns once everything it started has stopped.
 func (t *Tentacle) Run(ctx context.Context) error {
 	t.init()
-	go t.flushLoop(ctx)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Go(func() { t.flushLoop(ctx) })
 	if t.Images != "" || t.Firmware != "" {
-		go t.stageLoop(ctx)
+		wg.Go(func() { t.stageLoop(ctx) })
 	}
 	backoff := time.Second
 	for ctx.Err() == nil {
@@ -201,7 +206,7 @@ func (t *Tentacle) prefetch(ctx context.Context, snap server.RackSnapshot) error
 	need := map[string]bool{}
 	for _, n := range snap.Nodes {
 		for _, e := range n.Manifest.Entries {
-			if e.Digest != "" && !e.Secret && !t.Cache.Has(e.Digest) {
+			if e.Digest != "" && !e.Secret && !need[e.Digest] && !t.Cache.Has(e.Digest) {
 				need[e.Digest] = true
 			}
 		}
@@ -391,6 +396,13 @@ func (t *Tentacle) publish(snap server.RackSnapshot, sealed map[string]map[strin
 	defer t.mu.Unlock()
 	next := map[string]*node{}
 	for _, rn := range snap.Nodes {
+		if rn.Unavailable {
+			if old, ok := t.nodes[rn.Name]; ok {
+				next[rn.Name] = old
+			}
+			t.logf("tentacle %s: the head could not read %s's generation; keeping what it had", t.Rack, rn.Name)
+			continue
+		}
 		n := &node{RackNode: rn, digests: map[string]bool{}, plain: map[string]bool{}, sealed: map[string][]byte{}}
 		for _, e := range rn.Manifest.Entries {
 			if e.Digest != "" {
@@ -570,9 +582,7 @@ func (t *Tentacle) AgentHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		t.mu.Lock()
-		t.pending = append(t.pending, server.NodeReport{Node: name, Report: rep})
-		t.mu.Unlock()
+		t.queueReport(name, rep)
 		select {
 		case t.kick <- struct{}{}:
 		default:
@@ -664,6 +674,55 @@ func (t *Tentacle) Prewarm(ctx context.Context, m staging.Manifest) (staging.Sta
 	return f.Fetch(ctx, m, "")
 }
 
+// Bounds on what a tentacle holds for its rack's status reports. Reports
+// are soft state: one merged report per node is kept, so a quiet head or
+// a chatty node cannot grow the queue without limit.
+const (
+	maxChanges  = 1000 // changes kept per node report, newest
+	maxHooks    = 64   // hook results kept per node report, newest
+	maxDrift    = 2000 // drifted paths kept per node report
+	maxBatch    = 8 << 20
+	maxReportsB = 64 << 20 // queued bytes before the oldest reports are dropped
+)
+
+// queueReport merges rep into the node's pending report: the newest
+// state wins, and the changes and hook results of reports not yet sent
+// are kept (bounded), so their events still reach the head.
+func (t *Tentacle) queueReport(node string, rep server.AgentReport) {
+	t.mu.Lock()
+	if t.pending == nil {
+		t.pending = map[string]server.AgentReport{}
+	}
+	if old, ok := t.pending[node]; ok {
+		rep = mergeReports(old, rep)
+	}
+	t.pending[node] = trimReport(rep)
+	t.mu.Unlock()
+}
+
+func mergeReports(old, rep server.AgentReport) server.AgentReport {
+	rep.Changes = append(old.Changes, rep.Changes...)
+	rep.Hooks = append(old.Hooks, rep.Hooks...)
+	rep.Repaired += old.Repaired
+	if rep.Error == "" && old.Generation == rep.Generation {
+		rep.Error = old.Error
+	}
+	return rep
+}
+
+func trimReport(rep server.AgentReport) server.AgentReport {
+	if n := len(rep.Changes); n > maxChanges {
+		rep.Changes = rep.Changes[n-maxChanges:]
+	}
+	if n := len(rep.Hooks); n > maxHooks {
+		rep.Hooks = rep.Hooks[n-maxHooks:]
+	}
+	if len(rep.Drift) > maxDrift {
+		rep.Drift = rep.Drift[:maxDrift]
+	}
+	return rep
+}
+
 // flushLoop sends batched status reports upstream.
 func (t *Tentacle) flushLoop(ctx context.Context) {
 	every := t.Flush
@@ -687,22 +746,79 @@ func (t *Tentacle) flushLoop(ctx context.Context) {
 			}
 		}
 		t.mu.Lock()
-		batch := t.pending
+		pending := t.pending
 		t.pending = nil
 		t.mu.Unlock()
-		if len(batch) == 0 {
-			continue
-		}
-		if err := t.postJSON(ctx, "/tentacle/v1/status", batch); err != nil {
-			t.logf("tentacle %s: status: %v", t.Rack, err)
-			if !strings.Contains(err.Error(), "422") {
-				t.mu.Lock()
-				t.pending = append(batch, t.pending...) // retry next tick
-				t.mu.Unlock()
+		for _, batch := range batches(pending) {
+			err := t.postJSON(ctx, "/tentacle/v1/status", batch)
+			if err == nil {
+				continue
 			}
+			t.logf("tentacle %s: status: %v", t.Rack, err)
+			var he *httpError
+			if errors.As(err, &he) && he.code/100 == 4 {
+				continue // the head refused it; sending it again will not help
+			}
+			t.requeue(batch) // the head is away: retry next tick
 		}
 	}
 }
+
+// batches splits reports into requests well under the head's limit.
+func batches(pending map[string]server.AgentReport) [][]server.NodeReport {
+	var out [][]server.NodeReport
+	var cur []server.NodeReport
+	size := 0
+	for _, node := range slices.Sorted(maps.Keys(pending)) {
+		nr := server.NodeReport{Node: node, Report: pending[node]}
+		b, _ := json.Marshal(nr)
+		if len(cur) > 0 && size+len(b) > maxBatch {
+			out = append(out, cur)
+			cur, size = nil, 0
+		}
+		cur = append(cur, nr)
+		size += len(b)
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
+	return out
+}
+
+// requeue puts an unsent batch back under anything newer, dropping it if
+// the queue is already over its byte bound.
+func (t *Tentacle) requeue(batch []server.NodeReport) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.pending == nil {
+		t.pending = map[string]server.AgentReport{}
+	}
+	queued := 0
+	for _, r := range t.pending {
+		b, _ := json.Marshal(r)
+		queued += len(b)
+	}
+	for _, nr := range batch {
+		if queued > maxReportsB {
+			return
+		}
+		rep := nr.Report
+		if newer, ok := t.pending[nr.Node]; ok {
+			rep = mergeReports(rep, newer)
+		}
+		t.pending[nr.Node] = trimReport(rep)
+		b, _ := json.Marshal(rep)
+		queued += len(b)
+	}
+}
+
+// httpError is a non-2xx answer from the head.
+type httpError struct {
+	code int
+	msg  string
+}
+
+func (e *httpError) Error() string { return e.msg }
 
 func (t *Tentacle) getJSON(ctx context.Context, path string, v any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.Head+path, nil)
@@ -738,7 +854,7 @@ func (t *Tentacle) postJSON(ctx context.Context, path string, v any) error {
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return &httpError{resp.StatusCode, fmt.Sprintf("%s: %s", resp.Status, strings.TrimSpace(string(b)))}
 	}
 	return nil
 }

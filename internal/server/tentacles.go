@@ -39,6 +39,9 @@ type RackNode struct {
 	// SealKeyID names the key the node's secrets are sealed to; when it
 	// changes (the node enrolled again) cached sealed blobs are stale.
 	SealKeyID string `json:"sealKeyID,omitempty"`
+	// Unavailable says the head could not read the node's generation; the
+	// tentacle keeps what it had for the node rather than empty it.
+	Unavailable bool `json:"unavailable,omitempty"`
 }
 
 // AcceptsCert applies the node's certificate rules.
@@ -90,10 +93,14 @@ type NodeReport struct {
 // so there it is trusted with its rack's identities; with bootWindow
 // armed it cannot open one (reboot notices are node-signed).
 type EnrollRequest struct {
-	Node   string `json:"node"`
-	MAC    string `json:"mac,omitempty"`
-	Ticket string `json:"ticket,omitempty"`
-	CSR    []byte `json:"csr"` // DER
+	Node string `json:"node"`
+	MAC  string `json:"mac,omitempty"`
+	// Ticket is the boot ticket's public half (attest.Proof) and
+	// TicketProof binds it to this request (EnrollBinding). The ticket's
+	// secret half is never sent, so a relay cannot reuse it.
+	Ticket      string `json:"ticket,omitempty"`
+	TicketProof []byte `json:"ticketProof,omitempty"`
+	CSR         []byte `json:"csr"` // DER
 	// SealKey is the node's new seal public key (pki.NewSealKey), required
 	// with a ticket: the head seals the node's secrets to it. A renewal
 	// keeps the key the node enrolled with.
@@ -106,6 +113,10 @@ type EnrollRequest struct {
 type EnrollResponse struct {
 	Cert []byte `json:"cert"` // PEM
 }
+
+// TentacleCertTTL is how long a certificate a tentacle renews lasts. It
+// renews at two thirds of its life.
+const TentacleCertTTL = 30 * 24 * time.Hour
 
 // RenewMessage is what a renewing node signs with its current key.
 func RenewMessage(csr []byte) []byte {
@@ -191,18 +202,12 @@ func (t *Tentacles) rack(w http.ResponseWriter, r *http.Request) (string, bool) 
 }
 
 func (t *Tentacles) rackNodes(rack string) []v1.Node {
-	var out []v1.Node
-	for _, n := range t.Overlays.Store.Nodes("") {
-		if n.Rack == rack {
-			out = append(out, n)
-		}
-	}
-	return out
+	return t.Overlays.Store.NodesInRack(rack)
 }
 
 // Snapshot is the desired state of rack now.
 func (t *Tentacles) Snapshot(rack string) (RackSnapshot, error) {
-	rev, _ := t.Overlays.revision()
+	rev, _ := t.Overlays.revision(rack)
 	s := RackSnapshot{Rack: rack, Revision: rev, Nodes: []RackNode{}}
 	versions := map[string]bool{}
 	for _, n := range t.rackNodes(rack) {
@@ -211,7 +216,9 @@ func (t *Tentacles) Snapshot(rack string) (RackSnapshot, error) {
 		}
 		g, err := t.Overlays.current(n.Name)
 		if err != nil {
-			return s, err
+			// One unreadable generation must not stall the whole rack.
+			s.Nodes = append(s.Nodes, RackNode{Name: n.Name, Unavailable: true})
+			continue
 		}
 		rn := RackNode{Name: n.Name, Generation: g.Number, Manifest: g.Manifest, Envelope: t.Overlays.envelope(n.Name, g),
 			CertsFrom: n.Status.CertsFrom, Retired: n.Status.Phase == v1.PhaseRetired, SealKeyID: pki.SealKeyID(n.Status.SealKey)}
@@ -235,7 +242,7 @@ func (t *Tentacles) Snapshot(rack string) (RackSnapshot, error) {
 
 func (t *Tentacles) watch(ctx context.Context, rack string, since uint64) (RackSnapshot, error) {
 	for {
-		rev, ch := t.Overlays.revision()
+		rev, ch := t.Overlays.revision(rack)
 		if rev != since {
 			return t.Snapshot(rack)
 		}
@@ -426,6 +433,30 @@ func (t *Tentacles) Handler() http.Handler {
 		}
 		t.Boot.SetStaged(rack, rep.Versions)
 		w.WriteHeader(http.StatusNoContent)
+	})
+	// A tentacle renews its own certificate, so a rack does not lose its
+	// relay when an admin-issued one runs out. Only a tentacle the head
+	// lists may (Allow); delisting one stops its renewals too.
+	mux.HandleFunc("POST /tentacle/v1/renew", func(w http.ResponseWriter, r *http.Request) {
+		rack, ok := t.rack(w, r)
+		if !ok {
+			return
+		}
+		var req struct {
+			CSR []byte `json:"csr"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		cert, err := t.CA.SignCSR(req.CSR, pki.Identity{Role: pki.Tentacle, Name: rack}, TentacleCertTTL)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		t.Overlays.event("", "pki.tentacle_renewed", "tentacle/"+rack, "tentacle certificate renewed",
+			map[string]string{"rack": rack, "expires": cert.NotAfter.UTC().Format(time.RFC3339)})
+		writeJSON(w, EnrollResponse{Cert: pki.CertPEM(cert)})
 	})
 	mux.HandleFunc("POST /tentacle/v1/enroll", func(w http.ResponseWriter, r *http.Request) {
 		rack, ok := t.rack(w, r)
